@@ -1,5 +1,6 @@
 import { AUTO_ROUTE_DEF, ROUTER_TOOL_DEFS } from './router-tools.mjs';
 import { LEDGER_TOOL_DEFS, JOB_TOOL_DEF } from './ledger-tools.mjs';
+import { SUITE_DEFS, MERGED_TOOL_NAMES } from './suites.mjs';
 // The 13 Etuki MCP tools: names are stable; behaviour is backed by the collected ledger.
 const usageSchema = {
   type: 'object', additionalProperties: true,
@@ -81,7 +82,15 @@ export const TOOL_DEFS = [
   ...LEDGER_TOOL_DEFS,
   JOB_TOOL_DEF,
 ];
-export const TOOL_NAMES = TOOL_DEFS.map((t) => t.name);
+// Every callable definition (the 13 original tools, the task-level suites, the job tool and every merged
+// narrow tool). Callers keep working with any of these names.
+export const ALL_TOOL_DEFS = [...TOOL_DEFS.filter((t) => !MERGED_TOOL_NAMES.includes(t.name)), ...SUITE_DEFS, ...TOOL_DEFS.filter((t) => MERGED_TOOL_NAMES.includes(t.name))];
+TOOL_DEFS.length = 0;
+TOOL_DEFS.push(...ALL_TOOL_DEFS.filter((t) => !MERGED_TOOL_NAMES.includes(t.name)));
+/** Callable names (listed + merged). */
+export const TOOL_NAMES = ALL_TOOL_DEFS.map((t) => t.name);
+/** Names shown in tools/list, docs and pricing. */
+export const LISTED_TOOL_NAMES = TOOL_DEFS.map((t) => t.name);
 
 // Tool groups. MCP clients can request a subset: /api/v1/mcp?toolsets=core,router (default: all).
 export const CORE_TOOL_NAMES = ['attribute_team_spend_waste', 'audit_prompt_cache_payload', 'get_model_identity', 'analyze_same_model_cache', 'detect_model_downgrade_and_substitution',
@@ -91,7 +100,12 @@ export function toolsetOf(name) {
   if (CORE_TOOL_NAMES.includes(name)) return 'core';
   if (name === 'get_compute_job') return 'jobs';
   if (/^(tier_cliff_matrix|cost_crossover_points|context_fill_cost_curve|prompt_trim_value)$/.test(name)) return 'context';
+  if (name === 'context_cost') return 'context';
   return name.split('_')[0]; // route, ledger, market, cache, finance, bill
 }
-export const TOOLSETS = [...new Set(TOOL_NAMES.map(toolsetOf))];
-export const toolsFor = (sets) => (!sets || !sets.length || sets.includes('all') ? TOOL_DEFS : TOOL_DEFS.filter((t) => sets.includes(toolsetOf(t.name)) || t.name === 'get_compute_job'));
+export const TOOLSETS = [...new Set(LISTED_TOOL_NAMES.map(toolsetOf))];
+// ?toolsets=legacy lists every narrow tool as well (for clients pinned to the old names).
+export const toolsFor = (sets) => {
+  if (sets?.includes('legacy')) return ALL_TOOL_DEFS;
+  return !sets || !sets.length || sets.includes('all') ? TOOL_DEFS : TOOL_DEFS.filter((t) => sets.includes(toolsetOf(t.name)) || t.name === 'get_compute_job');
+};

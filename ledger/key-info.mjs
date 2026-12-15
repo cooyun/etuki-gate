@@ -52,7 +52,7 @@ function generic(o) {
 
 export function keyInfo(tool, out) {
   if (!out || typeof out !== 'object') return { headline: 'No result', metrics: [], next: null, tone: 'warn' };
-  let k; try { k = (SPECIFIC[tool] || generic)(out); } catch { k = generic(out); }
+  let k; try { k = (SPECIFIC[tool] || SPECIFIC[out.resolved_tool] || generic)(out); } catch { k = generic(out); }
   const failed = /ERROR|NOT_IN_LEDGER|INVALID|UNKNOWN|NEEDS_|NO_/.test(String(out.status || ''));
   return { headline: k.headline, metrics: (k.metrics || []).slice(0, 8), next: k.next ?? null, tone: failed ? 'warn' : 'neutral' };
 }

@@ -8,6 +8,7 @@
 // Variables (CRON_SECRET is never used here). GitHub-only, no server: LEDGER_COMPUTE_SECRET + GITHUB_DISPATCH_TOKEN
 // (jobs run in cooyun/etuki-gate; override with GITHUB_REPO / GITHUB_REF). Optional node: LEDGER_COMPUTE_URL.
 import { HEAVY_TOOLS } from './ledger-tools.mjs';
+import { resolveTool } from './suites.mjs';
 
 export const EDGE_ROWS = 400;          // audit/replay rows the edge prices itself
 export const EDGE_BYTES = 200_000;     // request bodies above this are never parsed on the edge
@@ -29,8 +30,8 @@ export function rowsOf(args) {
   return r + c;
 }
 const EDGE_ONLY = new Set(['get_model_identity', 'audit_prompt_cache_payload', 'detect_model_downgrade_and_substitution', 'get_compute_job']);
-export const needsOffload = (name, args, bytes = 0) => !EDGE_ONLY.has(name) && (bytes > EDGE_BYTES || (ROW_TOOLS.has(name) && rowsOf(args) > EDGE_ROWS) || HEAVY_TOOLS.has(name));
-const mustOffload = (name, args, bytes = 0) => bytes > EDGE_BYTES || (ROW_TOOLS.has(name) && rowsOf(args) > EDGE_ROWS);
+export const needsOffload = (name, args, bytes = 0) => { const t = resolveTool(name, args); return !EDGE_ONLY.has(t) && (bytes > EDGE_BYTES || (ROW_TOOLS.has(t) && rowsOf(args) > EDGE_ROWS) || HEAVY_TOOLS.has(t)); };
+const mustOffload = (name, args, bytes = 0) => bytes > EDGE_BYTES || (ROW_TOOLS.has(resolveTool(name, args)) && rowsOf(args) > EDGE_ROWS);
 export const quotaCost = (bytes) => Math.max(1, Math.ceil((bytes || 0) / 120_000));
 
 // ---------- compute node ----------

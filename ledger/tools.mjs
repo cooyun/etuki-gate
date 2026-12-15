@@ -10,6 +10,7 @@ import { sha256Hex, stableStringify } from './sources.mjs';
 import { TOOL_NAMES } from './tool-defs.mjs';
 import { auditTeam, parseExport } from './audit.mjs';
 import { routerHandlers } from './router-tools.mjs';
+import { suiteHandlers } from './suites.mjs';
 import { ledgerHandlers } from './ledger-tools.mjs';
 
 const DAY = 86400e3;
@@ -286,6 +287,7 @@ H.get_model_identity = async (a, ctx) => {
 
 export const TOOL_HANDLERS = H;
 Object.assign(H, routerHandlers, ledgerHandlers);
+Object.assign(H, suiteHandlers(H));
 H.get_compute_job = async (a, ctx) => (typeof ctx.job === 'function' ? ctx.job(String(a.job_id || ''), String(a.token || ''))
   : base('get_compute_job', ctx, { status: 'JOBS_ONLY_ON_HOSTED', note: 'Jobs exist only on the hosted server; local runs have no edge limit.' }));
 
