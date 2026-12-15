@@ -207,8 +207,46 @@ export async function auditTeam(rows, getDoc, opts = {}) {
     if (++gi % 50 === 0) { progress({ phase: 'analysing_groups', done: gi, total: groups.size }); await yieldFn(); }
   }
   for (const f of findings) if (f.row.at) { const h = hours.get(hourKey(f.row.at)); if (h) h.waste += f.waste30; }
-  progress({ phase: 'locating', done: total, total });
-  return summarise({ recs, findings, billed, billedRows, expected, priced, unpriced, hours, total });
+  const alerts = buildAlerts(recs, findings, opts);
+  progress({ phase: 'locating', done: total, total, partial: { alerts: alerts.length } });
+  return { ...summarise({ recs, findings, billed, billedRows, expected, priced, unpriced, hours, total }), alerts,
+    alert_thresholds: { max_key_hour_usd: opts.max_key_hour_usd ?? opts.max_account_hour_usd ?? null, min_cache_hit_pct: opts.min_cache_hit_pct ?? null, loop_calls_per_5m: loopN } };
+}
+
+/**
+ * Real-time alerts for teams. Thresholds are optional:
+ *  max_key_hour_usd (spend per key per clock hour), min_cache_hit_pct (cache-read share of prompts >= 4096 tokens, per key),
+ *  loop_calls_per_5m (REQUEST_BURST_LOOP findings). Spend uses the billed amount when present, otherwise the ledger price.
+ */
+export function buildAlerts(recs, findings, opts = {}) {
+  const out = [];
+  const maxH = opts.max_key_hour_usd ?? opts.max_account_hour_usd;
+  const cap = maxH === undefined || maxH === null || maxH === '' ? null : parseUsd30(String(maxH), false);
+  if (cap !== null) {
+    const byKH = new Map();
+    for (const r of recs) { if (r.at === null || (r.exp30 ?? null) === null && r.billed30 === null) continue;
+      const k = `${r.scope.key}\u0000${hourKey(r.at)}`; const e = byKH.get(k) || { key: r.scope.key, team: r.scope.team, hour: hourKey(r.at), v: 0n, n: 0 };
+      e.v += r.billed30 ?? r.exp30; e.n++; byKH.set(k, e); }
+    for (const e of byKH.values()) if (e.v > cap) out.push({ type: 'KEY_HOURLY_BUDGET_BREACH', severity: e.v > cap * 2n ? 'CRITICAL' : 'WARN',
+      scope: { team: e.team, key: e.key }, at: e.hour, value_usd: usd(e.v), threshold_usd: usd(cap), requests: e.n });
+  }
+  const minHit = Number(opts.min_cache_hit_pct);
+  if (Number.isFinite(minHit) && minHit > 0) {
+    const byK = new Map();
+    for (const r of recs) { if (!r.usage) continue; const P = r.usage.input + r.usage.cache_read + r.usage.cache_write + r.usage.cache_write_5m + r.usage.cache_write_1h;
+      if (P < 4096n) continue; const e = byK.get(r.scope.key) || { team: r.scope.team, read: 0n, prompt: 0n, n: 0, last: null };
+      e.read += r.usage.cache_read; e.prompt += P; e.n++; e.last = Math.max(e.last ?? 0, r.at ?? 0) || null; byK.set(r.scope.key, e); }
+    for (const [key, e] of byK) { const hit = e.prompt ? Number((e.read * 10000n) / e.prompt) / 100 : 0;
+      if (e.n >= 3 && hit < minHit) out.push({ type: 'CACHE_HIT_BELOW_MIN', severity: hit < minHit / 2 ? 'CRITICAL' : 'WARN', scope: { team: e.team, key },
+        at: e.last ? new Date(e.last).toISOString() : null, value_pct: hit, threshold_pct: minHit, requests: e.n }); }
+  }
+  const loops = new Map();
+  for (const f of findings) if (f.code === 'REQUEST_BURST_LOOP') { const k = `${f.row.scope.key}\u0000${f.row.scope.endpoint}`;
+    const e = loops.get(k) || { scope: { team: f.row.scope.team, key: f.row.scope.key, endpoint: f.row.scope.endpoint, model: f.row.scope.model }, max: 0, at: null, w: 0n };
+    e.max = Math.max(e.max, f.detail?.calls_in_5_minutes ?? 0); e.at = f.row.at ? new Date(f.row.at).toISOString() : e.at; e.w += f.waste30; loops.set(k, e); }
+  for (const e of loops.values()) out.push({ type: 'AGENT_LOOP', severity: 'CRITICAL', scope: e.scope, at: e.at, value_calls_per_5m: e.max, threshold: Number(opts.loop_calls_per_5m ?? 30), extra_usd: usd(e.w) });
+  const rank = { CRITICAL: 0, WARN: 1 };
+  return out.sort((a, b) => rank[a.severity] - rank[b.severity] || String(b.at).localeCompare(String(a.at))).slice(0, 200);
 }
 
 function summarise({ recs, findings, billed, billedRows, expected, priced, unpriced, hours, total }) {

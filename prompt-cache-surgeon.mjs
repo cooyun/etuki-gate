@@ -1,6 +1,6 @@
 // Deterministic, zero-simulation Prompt-Cache Payload Surgeon.
-// Inspects real OpenAI / Anthropic / DeepSeek / Gemini API request payloads (`system`, `messages`, `tools`)
-// to detect byte-level prefix cache breakers before deployment or inside CI/CD PR gates.
+// Supports single-payload static audit, multi-turn prefix byte-diff (`turns[]`),
+// zero-egress redacted hash mode (`redacted_prefix_hashes[]`), and custom enterprise `rates_override`.
 
 const ISO_TS_RE = /\b20\d{2}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b/g;
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi;
@@ -69,9 +69,9 @@ function toolSortKey(tool) {
 
 export const promptCacheSurgeonTool = {
   name: 'audit_prompt_cache_payload',
-  description: 'WHEN TO USE: Performs 100% real, deterministic static analysis on an actual OpenAI/Anthropic/DeepSeek request payload (`system`, `messages`, `tools`) to locate exact prompt-cache prefix breakers (timestamps, UUIDs, request IDs, unsorted tool schemas, or invalid Anthropic cache_control breakpoints) and returns byte-stabilized canonical `tools[]` plus actionable patch directives. Zero simulation, zero fabricated savings, zero external network calls.',
+  description: 'WHEN TO USE: Performs 100% deterministic static analysis on an OpenAI/Anthropic/DeepSeek request payload, multi-turn sequence (`turns[]`), or zero-egress pre-hashed prefix list (`redacted_prefix_hashes[]`) to detect prompt-cache prefix breakers and output byte-stabilized canonical `tools[]` plus enterprise `rates_override` waste math. For strict privacy, run locally via stdio MCP or pass `redacted_prefix_hashes[]` so zero prompt text leaves your machine.',
   annotations: {
-    title: 'Audit & Patch Real Prompt-Cache Request Payload',
+    title: 'Audit & Patch Prompt-Cache Payloads (Single, Multi-Turn, or Redacted Hash)',
     readOnlyHint: true,
     destructiveHint: false,
     idempotentHint: true,
@@ -87,34 +87,33 @@ export const promptCacheSurgeonTool = {
         default: 'auto',
         description: 'Target provider wire protocol (auto-detected if omitted).'
       },
-      system: {
-        type: 'array',
-        description: 'Optional Anthropic-style top-level system array of text blocks.'
-      },
-      messages: {
-        type: 'array',
-        description: 'Actual chat messages array (each with role and string/block content).'
-      },
-      tools: {
-        type: 'array',
-        description: 'Actual tool/function schema definitions array to check for deterministic byte ordering.'
-      }
+      system: { type: 'array', description: 'Optional structured system content blocks array inspected for dynamic prefixes and cache_control placement.' },
+      system_text: { type: 'string', description: 'Optional plain-text system prompt inspected for dynamic timestamps, UUIDs, and cache invalidators.' },
+      messages: { type: 'array', description: 'Optional chat messages array inspected for prefix stability and cache_control placement.' },
+      tools: { type: 'array', description: 'Optional tool/function schema definitions array checked for deterministic canonical byte ordering.' },
+      turns: { type: 'array', description: 'Optional multi-turn sequence [{system, tools}] to detect turn-over-turn byte drift in static prefixes.' },
+      redacted_prefix_hashes: { type: 'array', description: 'Zero-egress privacy mode: array of client-side SHA-256/FNV hashes of consecutive turns static prefixes (no raw prompt text transmitted).' },
+      rates_override: { type: 'object', description: 'Optional enterprise contract rates {input_usd_1m, cache_read_usd_1m, prefix_tokens, monthly_requests} for deterministic waste calculation.' }
     }
   }
 };
 
 export function auditPromptCachePayload(input = {}) {
   const providerRaw = String(input.provider || 'auto').toLowerCase();
-  const system = input.system;
+  const system = input.system !== undefined ? input.system : input.system_text;
   const messages = Array.isArray(input.messages) ? input.messages : [];
   const tools = Array.isArray(input.tools) ? input.tools : [];
+  const turns = Array.isArray(input.turns) ? input.turns : [];
+  const redactedHashes = Array.isArray(input.redacted_prefix_hashes) ? input.redacted_prefix_hashes : [];
+  const ratesOverride = input.rates_override && typeof input.rates_override === 'object' ? input.rates_override : null;
 
-  if (system === undefined && messages.length === 0 && tools.length === 0) {
+  if (system === undefined && messages.length === 0 && tools.length === 0 && turns.length === 0 && redactedHashes.length === 0) {
     return {
+      cache_ready: false,
       status: 'INVALID_PAYLOAD',
       simulation: false,
       ci_exit_code: 1,
-      error: 'Provide at least one real field: system, messages[], or tools[].'
+      error: 'Provide at least one real field: system, system_text, messages[], tools[], turns[], or redacted_prefix_hashes[].'
     };
   }
 
@@ -123,7 +122,43 @@ export function auditPromptCachePayload(input = {}) {
   let totalStaticPrefixChars = 0;
   let detectedAnthropicWire = providerRaw === 'anthropic';
 
-  // 1. Inspect top-level `system` (Anthropic / Gemini style)
+  // 0. Zero-egress redacted hash verification mode
+  let multiTurnDriftPairs = 0;
+  if (redactedHashes.length >= 2) {
+    for (let i = 1; i < redactedHashes.length; i++) {
+      if (String(redactedHashes[i]) !== String(redactedHashes[i - 1])) {
+        multiTurnDriftPairs++;
+        findings.push({
+          code: 'REDACTED_PREFIX_HASH_DRIFT',
+          severity: 'CRITICAL',
+          location: `redacted_prefix_hashes[${i - 1}->${i}]`,
+          evidence: `Prefix hash changed from ${String(redactedHashes[i - 1]).slice(0, 16)} to ${String(redactedHashes[i]).slice(0, 16)} between consecutive turns.`,
+          fix: 'Inspect local system prompt and tool schema serialization between these two turns; prefix bytes mutated and invalidated the cache.'
+        });
+      }
+    }
+  }
+
+  // 0b. Multi-turn raw prefix byte-diff mode
+  if (turns.length >= 2) {
+    let prevFp = null;
+    turns.forEach((t, idx) => {
+      const fp = fnv1aHex(JSON.stringify({ system: t?.system ?? t?.system_text ?? null, tools: t?.tools ?? null }));
+      if (prevFp !== null && fp !== prevFp) {
+        multiTurnDriftPairs++;
+        findings.push({
+          code: 'MULTI_TURN_STATIC_PREFIX_DRIFT',
+          severity: 'CRITICAL',
+          location: `turns[${idx - 1}->${idx}]`,
+          evidence: `Static prefix fingerprint mutated from ${prevFp} to ${fp}.`,
+          fix: 'Keep system instructions and canonicalized tools[] byte-identical across all turns in a session.'
+        });
+      }
+      prevFp = fp;
+    });
+  }
+
+  // 1. Inspect top-level `system`
   const systemBlocks = extractTextFromContent(system);
   let sawVolatileInSystem = false;
   for (const blk of systemBlocks) {
@@ -132,8 +167,7 @@ export function auditPromptCachePayload(input = {}) {
       totalCacheBreakpoints++;
       detectedAnthropicWire = true;
     }
-    const hits = scanVolatileMatches(blk.text);
-    for (const h of hits) {
+    for (const h of scanVolatileMatches(blk.text)) {
       sawVolatileInSystem = true;
       findings.push({
         code: h.kind,
@@ -154,7 +188,7 @@ export function auditPromptCachePayload(input = {}) {
     }
   }
 
-  // 2. Inspect `tools[]` deterministic ordering & breakpoints
+  // 2. Inspect `tools[]` deterministic ordering
   let canonicalTools = null;
   let toolsReordered = false;
   let toolsFingerprintBefore = null;
@@ -169,8 +203,7 @@ export function auditPromptCachePayload(input = {}) {
         totalCacheBreakpoints++;
         detectedAnthropicWire = true;
       }
-      const hits = scanVolatileMatches(JSON.stringify(t));
-      for (const h of hits) {
+      for (const h of scanVolatileMatches(JSON.stringify(t))) {
         findings.push({
           code: `TOOL_SCHEMA_${h.kind}`,
           severity: 'HIGH',
@@ -181,9 +214,7 @@ export function auditPromptCachePayload(input = {}) {
       }
     });
 
-    const sortedTools = [...tools]
-      .map(canonicalSortDeep)
-      .sort((a, b) => toolSortKey(a).localeCompare(toolSortKey(b)));
+    const sortedTools = [...tools].map(canonicalSortDeep).sort((a, b) => toolSortKey(a).localeCompare(toolSortKey(b)));
     const canonicalToolsJson = JSON.stringify(sortedTools);
     toolsFingerprintAfter = fnv1aHex(canonicalToolsJson);
     toolsReordered = rawToolsJson !== canonicalToolsJson;
@@ -199,7 +230,7 @@ export function auditPromptCachePayload(input = {}) {
     }
   }
 
-  // 3. Inspect leading system/developer messages + breakpoints across all messages
+  // 3. Inspect leading messages
   messages.forEach((msg, idx) => {
     if (!msg || typeof msg !== 'object') return;
     const role = String(msg.role || '').toLowerCase();
@@ -213,8 +244,7 @@ export function auditPromptCachePayload(input = {}) {
         detectedAnthropicWire = true;
       }
       if (isPrefixRole) {
-        const hits = scanVolatileMatches(blk.text);
-        for (const h of hits) {
+        for (const h of scanVolatileMatches(blk.text)) {
           volatileHere = true;
           findings.push({
             code: h.kind,
@@ -238,8 +268,6 @@ export function auditPromptCachePayload(input = {}) {
   });
 
   const resolvedProvider = providerRaw !== 'auto' ? providerRaw : (detectedAnthropicWire ? 'anthropic' : 'openai');
-
-  // 4. Provider-specific breakpoint rules
   if (resolvedProvider === 'anthropic') {
     if (totalCacheBreakpoints > 4) {
       findings.push({
@@ -247,23 +275,42 @@ export function auditPromptCachePayload(input = {}) {
         severity: 'CRITICAL',
         location: 'cache_control',
         evidence: `Found ${totalCacheBreakpoints} cache_control breakpoints (Anthropic hard limit is 4).`,
-        fix: 'Consolidate cache_control markers to at most 4 breakpoints: last tool, static system block, and up to 2 stable conversation turns.'
+        fix: 'Consolidate cache_control markers to at most 4 breakpoints.'
       });
     } else if (totalCacheBreakpoints === 0 && totalStaticPrefixChars >= 4096) {
       findings.push({
         code: 'ANTHROPIC_LARGE_PREFIX_MISSING_CACHE_CONTROL',
         severity: 'HIGH',
         location: 'system/tools',
-        evidence: `Detected ${totalStaticPrefixChars} chars (~${Math.round(totalStaticPrefixChars / 4)} est. tokens) of static prefix with 0 explicit cache_control breakpoints.`,
+        evidence: `Detected ${totalStaticPrefixChars} chars of static prefix with 0 explicit cache_control breakpoints.`,
         fix: 'Attach cache_control: { "type": "ephemeral" } to the final static system block and/or final tool definition.'
       });
     }
   }
 
+  let contractWasteMath = null;
+  if (ratesOverride && findings.length > 0) {
+    const inp = Number(ratesOverride.input_usd_1m);
+    const cr = Number(ratesOverride.cache_read_usd_1m);
+    const reqs = Number(ratesOverride.monthly_requests || 0);
+    const tok = Number(ratesOverride.prefix_tokens || Math.round(totalStaticPrefixChars / 4));
+    if (Number.isFinite(inp) && Number.isFinite(cr) && inp > cr && reqs > 0 && tok > 0) {
+      const deltaPerReq = ((inp - cr) * tok) / 1e6;
+      contractWasteMath = {
+        valuation_basis: 'CUSTOMER_RATES_OVERRIDE_ARITHMETIC',
+        prefix_tokens_used: tok,
+        monthly_requests: reqs,
+        avoidable_monthly_spend_usd: Number((deltaPerReq * reqs).toFixed(2))
+      };
+    }
+  }
+
   const criticalOrHigh = findings.filter(f => f.severity === 'CRITICAL' || f.severity === 'HIGH').length;
   return {
+    cache_ready: findings.length === 0,
     status: findings.length === 0 ? 'PASS_CACHE_SAFE' : 'CACHE_BREAKERS_DETECTED',
     simulation: false,
+    privacy_mode: redactedHashes.length > 0 && system === undefined && messages.length === 0 ? 'ZERO_EGRESS_REDACTED_HASH' : 'STANDARD_PAYLOAD',
     provider_evaluated: resolvedProvider,
     ci_exit_code: criticalOrHigh > 0 ? 2 : 0,
     summary: {
@@ -271,11 +318,13 @@ export function auditPromptCachePayload(input = {}) {
       critical_or_high_findings: criticalOrHigh,
       static_prefix_chars_observed: totalStaticPrefixChars,
       anthropic_cache_breakpoints_observed: totalCacheBreakpoints,
+      multi_turn_drift_pairs: multiTurnDriftPairs,
       tools_count: tools.length,
       tools_reordered_by_canonicalizer: toolsReordered,
       tools_fingerprint_before: toolsFingerprintBefore,
       tools_fingerprint_after: toolsFingerprintAfter
     },
+    contract_waste_estimate: contractWasteMath,
     findings,
     patched_artifacts: {
       canonical_tools: toolsReordered ? canonicalTools : null,

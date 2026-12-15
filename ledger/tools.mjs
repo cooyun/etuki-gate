@@ -191,6 +191,7 @@ H.attribute_team_spend_waste = async (a, ctx) => {
   const truncated = rows.length > cap; rows = rows.slice(0, cap);
   const getDoc = async (q) => { const r = await ctx.getModel(q); return r?.doc && (r.confidence ?? 0) >= 0.9 ? r.doc : null; };
   const res = await auditTeam(rows, getDoc, { policy: a.endpoint_policy, tolerance_usd: a.tolerance_usd, loop_calls_per_5m: a.loop_calls_per_5m, inclusiveDefault: a.input_includes_cache,
+    max_key_hour_usd: a.max_key_hour_usd ?? a.max_account_hour_usd, min_cache_hit_pct: a.min_cache_hit_pct,
     onProgress: ctx.progress, yieldFn: () => new Promise((r) => setTimeout(r, 0)) });
   return base('attribute_team_spend_waste', ctx, { ...res, rows_received: rows.length, truncated, row_cap: cap,
     privacy: 'Keys are masked to their last 4 characters; prompt text is never read.' });

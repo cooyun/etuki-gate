@@ -9,6 +9,7 @@ const SPECIFIC = {
     headline: o.headline || (o.status === 'OK' ? 'No leak found' : o.status),
     metrics: [m('Requests priced', o.summary ? `${o.summary.priced}/${o.summary.requests}` : null), m('Billed', money(o.summary?.billed_usd)), m('Ledger', money(o.summary?.ledger_usd)),
       m('Recoverable', `${money(o.summary?.recoverable_usd)} (${pct(o.summary?.recoverable_pct)})`, Number(o.summary?.recoverable_pct) >= 5 ? 'bad' : Number(o.summary?.recoverable_pct) > 0 ? 'warn' : 'good'),
+      ...((o.alerts || []).length ? [m('Alerts', `${o.alerts.filter((x) => x.severity === 'CRITICAL').length} critical, ${o.alerts.length} total`, o.alerts.some((x) => x.severity === 'CRITICAL') ? 'bad' : 'warn')] : []),
       ...(o.pinpoints || []).slice(0, 3).map((p) => m(p.label, `${money(p.waste_usd)} \u2192 ${p.located_at.map((s) => s.name).join(' \u203a ') || 'all'}`, 'bad'))],
     next: o.pinpoints?.[0]?.fix ?? null }),
   reconcile_usage_receipt: (o) => ({

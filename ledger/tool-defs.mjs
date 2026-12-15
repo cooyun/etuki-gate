@@ -25,6 +25,7 @@ export const TOOL_DEFS = [
       csv_text: { type: 'string', description: 'Raw CSV or JSONL export text.' }, rates_override: { type: 'object' },
       max_account_hour_usd: { type: 'number' }, min_cache_hit_pct: { type: 'number' }, loop_calls_per_5m: { type: 'number' },
       endpoint_policy: { type: 'object', additionalProperties: { type: 'array', items: { type: 'string' } }, description: 'Allowed models per endpoint/agent, e.g. {"support-agent": ["anthropic/claude-haiku-5-5"]}.' },
+      max_key_hour_usd: { type: 'number', description: 'Alert when one API key spends more than this in a clock hour.' },
       tolerance_usd: { type: 'string' }, input_includes_cache: { type: 'boolean', description: 'Default for rows that do not say whether input_tokens includes cached tokens.' } } } },
   { name: 'audit_prompt_cache_payload', title: 'Prompt-cache breaker audit with prefix fingerprints',
     description: 'WHEN TO USE: Static, deterministic audit of an OpenAI/Anthropic/Gemini/DeepSeek/any OpenAI-compatible request payload, a multi-turn sequence or client-side prefix hashes. Finds timestamps, UUIDs, unstable tool order and volatile bytes before cache breakpoints, checks the model\'s minimum cacheable length from vendor docs, emits stable per-block prefix fingerprints for CI drift tracking, and prices the monthly waste on the ledger. For zero egress pass redacted_prefix_hashes[] or run the local stdio server.',
