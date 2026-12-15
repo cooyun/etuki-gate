@@ -38,6 +38,9 @@ export function buildBrief({ models, index, changes, radar, date, now }) {
   const nowMs = Date.parse(now);
   const week = nowMs - 7 * 86400e3;
   const popMax = Math.max(1, ...index.map((e) => e.pop || 0));
+  // Models already listed at the ledger's first collection are dated by their release date, not by our first sighting.
+  let genesis = Infinity; for (const e of index) { const t = Date.parse(e.fs || ''); if (t < genesis) genesis = t; }
+  const seenAt = (e) => { const t = Date.parse(e.fs || now); if (Number.isFinite(genesis) && t - genesis < 6 * 3600e3) { const r = Date.parse(`${e.rel || ''}T00:00:00Z`); return Number.isFinite(r) ? r : 0; } return t; };
   const recentChanges = changes.filter((c) => Date.parse(c.at) >= week);
   const changedIds = new Set(recentChanges.map((c) => c.model));
   const newIds = new Set(radar.filter((r) => Date.parse(r.first_seen_at) >= week).map((r) => r.id));
@@ -46,7 +49,7 @@ export function buildBrief({ models, index, changes, radar, date, now }) {
   const scored = [];
   for (const id of pool) {
     const doc = models[id]; const e = index.find((x) => x.id === id); if (!doc || !e) continue;
-    const fs = Date.parse(e.fs || now); const ageDays = Math.max(0, (nowMs - fs) / 86400e3);
+    const fs = seenAt(e); const ageDays = Math.max(0, (nowMs - fs) / 86400e3);
     const fresh = Math.exp(-ageDays / 3);
     const pop = (e.pop || 0) / popMax;
     const move = Math.max(0, ...recentChanges.filter((c) => c.model === id).map(moveSize));

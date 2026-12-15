@@ -1,9 +1,9 @@
-// Plans: every plan can call all 13 tools and every API; plans differ only in limits.
+// Plans: every plan can call every tool and every API; plans differ only in limits.
 // Prices map to the Paddle price ids already configured in Cloudflare (NEXT_PUBLIC_PADDLE_PRICE_*).
 
 export const PLANS = [
   { id: 'free', name: 'Free', audience: 'Try everything', price: { monthly: 0 },
-    pitch: 'All 13 tools, browser-local bill audit and the full model ledger. No account.',
+    pitch: 'Every tool, browser-local bill audit and the full model ledger. No account.',
     limits: { hosted_calls_per_day: 200, rows_per_call: 2000, explain_depth: 2, time_machine_days: 30, fingerprint_matches: 3, alerts: 0, signed_reports_per_month: 0, ci_repos: 0, seats: 1, webhooks: false, history_days: 7, export: false, support: 'Community' } },
   { id: 'developer', checkout: { monthly: 'BILL_DEV_MONTHLY' }, name: 'Developer', audience: 'Individual engineers', price: { monthly: 19 },
     pitch: 'For one person running Claude Code, Cursor, Codex or Gemini CLI every day.',

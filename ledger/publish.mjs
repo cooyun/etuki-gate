@@ -4,6 +4,8 @@ import { buildBrief } from './brief.mjs';
 import { leafHash, merkleRoot, signManifest } from './sign.mjs';
 import { sha256Hex } from './sources.mjs';
 import { TOOL_NAMES } from './tool-defs.mjs';
+import { vendorGrade } from './compare.mjs';
+import { cardFromEntry, FEATURED_STATUSES, DIR_PAGE } from './cards.mjs';
 
 const SHARD_BYTES = 1_200_000; // D1 string limit is 2 MB per value; stay well under it
 const CHANGES_KEEP = 2000;
@@ -54,6 +56,19 @@ export async function buildDocs(consolidated, { prevChanges = [], now = new Date
   // Edge tools scan only priced models with slim fields, so a scan stays inside the free-plan CPU budget.
   const priced = index.filter((e) => e.h?.input != null && e.h?.output != null).map((e) => ({ id: e.id, vendor: e.vendor, name: e.name, st: e.st, ch: e.ch, h: e.h, ctx: e.ctx, tiered: e.tiered, q: e.q, pop: e.pop, rel: e.rel, fs: e.fs }));
 
+  // Page views precomputed here (unlimited CPU) so every edge page parses only a small document.
+  const pricedVendor = priced.filter((e) => vendorGrade(e));
+  const featured = index.filter((e) => FEATURED_STATUSES.includes(e.st) && e.h?.input != null).map((e) => cardFromEntry(e, now));
+  const dirCards = index.map((e) => cardFromEntry(e, now)).sort((a, b) => a.model_id.localeCompare(b.model_id) || a.channel.localeCompare(b.channel));
+  const dirPages = []; for (let i = 0; i < dirCards.length; i += DIR_PAGE) dirPages.push(dirCards.slice(i, i + DIR_PAGE));
+  const dirMeta = { pages: Math.max(1, dirPages.length), size: DIR_PAGE, total: dirCards.length, priced: dirCards.filter((c) => c.unit === 'token' && c.rates.input !== null && c.rates.output !== null).length,
+    channels: new Set(dirCards.map((c) => c.channel)).size, providers: new Set(dirCards.map((c) => c.provider)).size };
+  const byVendor = new Map();
+  for (const e of index) { if (!['VERIFIED', 'AUTHORITATIVE_SINGLE'].includes(e.st)) continue; if (!byVendor.has(e.vendor)) byVendor.set(e.vendor, []); byVendor.get(e.vendor).push(e); }
+  const modelsView = { vendors: [...byVendor.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
+    .map(([v, list]) => ({ vendor: v, count: list.length, rows: [...list].sort((a, b) => String(b.rel || '').localeCompare(String(a.rel || '')) || a.id.localeCompare(b.id)).slice(0, 40).map(searchRow) })) };
+  const pricedIds = index.filter((e) => e.st === 'VERIFIED' || e.st === 'AUTHORITATIVE_SINGLE').map((e) => e.id);
+
   const leaves = await Promise.all(ids.map((id) => leafHash(models[id])));
   const root = await merkleRoot(leaves);
   let manifest = { epoch: now, root, count: ids.length, generated_at: now, leaf_algorithm: 'sha256("leaf:" + canonical_json(model_doc))', node_algorithm: 'sha256("node:" + left + right), odd node promoted' };
@@ -68,6 +83,12 @@ export async function buildDocs(consolidated, { prevChanges = [], now = new Date
     ...shard('docs', ids.map((id) => models[id])),
     ...shard('leaves', ids.map((id, i) => [id, leaves[i]])),
     ...vendorShards(models, ids),
+    { key: 'priced:vendor', value: pricedVendor },
+    { key: 'cards:featured', value: featured },
+    { key: 'dir:meta', value: dirMeta },
+    ...dirPages.map((p, i) => ({ key: `dir:${i}`, value: p })),
+    { key: 'view:models', value: modelsView },
+    { key: 'ids:priced', value: pricedIds },
     { key: 'facts', value: facts },
     { key: 'radar', value: radar },
     { key: 'changes:recent', value: allChanges },

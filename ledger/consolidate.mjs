@@ -84,6 +84,14 @@ function gateChannel(atoms, channel) {
  * observations: collector output; previous: { [model_id]: doc }; now: ISO string.
  * Returns { models, changes, discrepancies, health }.
  */
+// Display names: drop icon glyphs scraped from vendor pages (Unicode private use area) and a router's "Vendor: " prefix.
+export function cleanName(name, vendor) {
+  let n = String(name || '').replace(/[\uE000-\uF8FF\u200B-\u200D\uFEFF]/g, '').replace(/\s+/g, ' ').trim();
+  const m = n.match(/^([A-Za-z0-9 .&-]{2,30}):\s+(.+)$/);
+  if (m && vendor && m[1].toLowerCase().replace(/[^a-z0-9]/g, '').startsWith(String(vendor).toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 4))) n = m[2];
+  return n;
+}
+
 export function consolidate(observations, previous = {}, now = new Date().toISOString()) {
   const health = observations.map((o) => ({ source: o.source, kind: o.kind, url: o.final_url || o.url, ok: !!o.ok, error: o.error || null,
     records: o.records?.length || 0, retrieved_at: o.retrieved_at, sha256: o.sha256 || null, extract_sha256: o.extract_sha256 || null, rendered: !!o.rendered }));
@@ -112,7 +120,7 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
     const first_seen = { ...(prev?.first_seen || {}) };
     for (const r of recs) if (!first_seen[r.source]) first_seen[r.source] = now;
     const doc = {
-      id, vendor, name: named[0]?.name || prev?.name || id.split('/').pop(),
+      id, vendor, name: cleanName(named[0]?.name || prev?.name || id.split('/').pop(), vendor) || id.split('/').pop(),
       aliases: [...new Set([...(prev?.aliases || []), ...recs.map((r) => r.raw_id), ...recs.flatMap((r) => r.aliases || [])])].slice(0, 40),
       context_window: ctxRec[0]?.context_window || prev?.context_window || null,
       max_output: recs.find((r) => r.max_output)?.max_output || prev?.max_output || null,
@@ -235,11 +243,28 @@ export function indexEntry(doc) {
 }
 
 /** Vendor-first discovery radar: first sighting per source and how far the vendor's own listing led aggregators. */
+/** Time of the ledger's first collection: models first seen then were already on the market, not new. */
+export function ledgerGenesis(models) {
+  let g = Infinity;
+  for (const d of Object.values(models)) for (const t of Object.values(d.first_seen || {})) { const x = Date.parse(t); if (x < g) g = x; }
+  return Number.isFinite(g) ? g : null;
+}
+const LAUNCH_WINDOW_MS = 6 * 3600e3;
 export function radar(models, now, days = 30) {
   const cutoff = Date.parse(now) - days * 86400e3; const out = [];
+  const genesis = ledgerGenesis(models);
   for (const d of Object.values(models)) {
     const fs = d.first_seen || {}; const times = Object.values(fs).map(Date.parse).filter(Number.isFinite);
-    if (!times.length || Math.min(...times) < cutoff) continue;
+    if (!times.length) continue;
+    // Present at the first collection: only the vendor's release date can say whether it is new.
+    if (genesis !== null && Math.min(...times) - genesis < LAUNCH_WINDOW_MS) {
+      const rel = Date.parse(`${d.release_date?.value || ''}T00:00:00Z`);
+      if (!Number.isFinite(rel) || rel < cutoff) continue;
+      out.push({ id: d.id, vendor: d.vendor, name: d.name, first_seen_at: new Date(rel).toISOString(), first_seen_by: 'release_date', vendor_first_seen_at: null, aggregator_first_seen_at: null,
+        vendor_lead_hours: null, priced: Object.values(d.channels || {}).some((c) => LEDGER_GRADE.has(c.status)), status: d.best_status, context_window: d.context_window, before_ledger: true });
+      continue;
+    }
+    if (Math.min(...times) < cutoff) continue;
     const vendorT = Object.entries(fs).filter(([s]) => s.startsWith('vendor')).map(([, t]) => Date.parse(t));
     const aggT = Object.entries(fs).filter(([s]) => !s.startsWith('vendor')).map(([, t]) => Date.parse(t));
     const v = vendorT.length ? Math.min(...vendorT) : null, a = aggT.length ? Math.min(...aggT) : null;
