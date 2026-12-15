@@ -1,0 +1,34 @@
+name: Compute job (large Etuki tool calls)
+# Dispatched by www.etuki.com with a fine-grained token (Actions: write) when a call is too large for Cloudflare.
+# Forks and pull requests cannot trigger this workflow or read its secret. The log shows only "ok"/"failed".
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: 'Job id'
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: compute-${{ github.run_id }}
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Mask job id
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+        run: echo "::add-mask::$JOB_ID"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run job
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          LEDGER_COMPUTE_SECRET: ${{ secrets.LEDGER_COMPUTE_SECRET }}
+          ETUKI_BASE: https://www.etuki.com
+        run: node compute/run-job.mjs

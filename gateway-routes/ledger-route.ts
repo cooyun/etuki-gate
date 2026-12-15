@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import JOURNAL_485_CHAIN from '../../../../public/api/oracle/ledger-485-journal.json';
-import E3_LEDGER from '../../../../public/api/oracle/e3-agentrouter-real-ledger.json';
-import VOUCHERS_BUNDLE from '../../../../public/api/oracle/sanitized-financial-vouchers.json';
-import INDEP_AR_DOC from '../../../../public/api/oracle/independent-ar-customer-invoices-485.json';
-import INDEP_AP_DOC from '../../../../public/api/oracle/independent-ap-vendor-bills-485.json';
-import INDEP_STL_DOC from '../../../../public/api/oracle/independent-gateway-settlements-485.json';
+import JOURNAL_485_CHAIN from '../../../../data/legacy-oracle/ledger-485-journal.json';
+import E3_LEDGER from '../../../../data/legacy-oracle/e3-agentrouter-real-ledger.json';
+import VOUCHERS_BUNDLE from '../../../../data/legacy-oracle/sanitized-financial-vouchers.json';
+import INDEP_AR_DOC from '../../../../data/legacy-oracle/independent-ar-customer-invoices-485.json';
+import INDEP_AP_DOC from '../../../../data/legacy-oracle/independent-ap-vendor-bills-485.json';
+import INDEP_STL_DOC from '../../../../data/legacy-oracle/independent-gateway-settlements-485.json';
 
 export const runtime = 'edge';
 

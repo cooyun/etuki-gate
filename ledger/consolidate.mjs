@@ -1,0 +1,264 @@
+// Consolidation: observations -> model documents with field-level quorum, anomaly gates and price history.
+// Pure ESM; runs on the collector host (gw-sg / CI). The Worker never consolidates.
+import { modelSlug, canonicalVendor } from './resolve.mjs';
+import { parseRate, absBig, toCount } from './decimal.mjs';
+import { stableStringify } from './sources.mjs';
+
+const AGREE_REL_PPM = 5000n; // 0.5 %: different datasets round differently
+export const STATUS_RANK = { VERIFIED: 0, AUTHORITATIVE_SINGLE: 1, CORROBORATED_SECONDARY: 2, SECONDARY_SINGLE: 3, NEEDS_REVIEW: 7, CONFLICT: 8, REJECTED: 9 };
+export const LEDGER_GRADE = new Set(['VERIFIED', 'AUTHORITATIVE_SINGLE']);
+const HISTORY_CAP = 300;
+
+const keyOf = (a, wildTtl = false) => [a.dim, a.tier?.gt ?? '', a.tier?.lte ?? '', a.mod?.batch ? 1 : 0, a.mod?.geo || 'global', wildTtl ? '*' : a.mod?.ttl ?? '', a.mod?.svc || 'standard'].join('|');
+const sameDimFamily = (a, b) => a.dim === b.dim && !!a.mod?.batch === !!b.mod?.batch && (a.mod?.svc || 'standard') === (b.mod?.svc || 'standard') && (a.mod?.geo || 'global') === (b.mod?.geo || 'global');
+function agrees(x, y) {
+  const a = parseRate(x), b = parseRate(y);
+  if (a === null || b === null) return false;
+  if (a === b) return true;
+  const base = a > b ? a : b;
+  return absBig(a - b) * 1000000n <= base * AGREE_REL_PPM;
+}
+// A source without TTL detail (null) describes the provider's default write, i.e. the shortest TTL tier.
+const ttlCompatible = (sec, auth) => { const s = sec.mod?.ttl ?? null, a = auth.mod?.ttl ?? null; return s === a || (s === null && (a === '5m' || a === null)) || (a === null && s === '5m'); };
+const isAuthoritativeFor = (rec, channel) => (rec.kind === 'vendor_page' && channel.startsWith('vendor:')) || (rec.kind === 'router' && channel.startsWith('router:'));
+
+function groupBy(list, f) { const m = new Map(); for (const x of list) { const k = f(x); if (!m.has(k)) m.set(k, []); m.get(k).push(x); } return m; }
+
+/** Split ids that one source lists with several dated variants priced differently (e.g. -2411 vs -2502). */
+function splitDatedVariants(records) {
+  const bySrcModel = groupBy(records, (r) => `${r.source}|${r.channel}|${r.model_id}`);
+  for (const group of bySrcModel.values()) {
+    const raws = groupBy(group, (r) => r.raw_id);
+    if (raws.size < 2) continue;
+    const prints = new Set([...raws.values()].map((g) => stableStringify(g[0].dims)));
+    if (prints.size < 2) continue;
+    if (new Set(group.map((r) => modelSlug(r.raw_id, { keepDate: true }))).size < 2) continue; // same model, other region/tier: not a dated variant
+    for (const r of group) { const dated = modelSlug(r.raw_id, { keepDate: true }); if (dated && r.vendor) r.model_id = `${r.vendor}/${dated}`; }
+  }
+}
+
+function pickReleaseDate(model_id, recs) {
+  const order = ['vendor_api', 'vendor_page', 'dataset', 'router', 'benchmark'];
+  const cands = recs.filter((r) => r.release_date).sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+  const code = /-(\d{2})(\d{2})$/.exec(String(model_id)); // YYMM in ids such as pixtral-large-2502
+  for (const c of cands) {
+    if (code) {
+      const y = 2000 + Number(code[1]), mo = Number(code[2]);
+      if (mo >= 1 && mo <= 12) {
+        const d = new Date(c.release_date); const diff = Math.abs((d.getUTCFullYear() - y) * 12 + (d.getUTCMonth() + 1 - mo));
+        if (diff > 2) continue; // contradicts the id's own date code: never publish it
+      }
+    }
+    return { value: c.release_date, source: c.source };
+  }
+  if (code) { const y = 2000 + Number(code[1]), mo = Number(code[2]); if (mo >= 1 && mo <= 12) return { value: `${y}-${String(mo).padStart(2, '0')}-01`, source: 'derived_from_model_id_date_code' }; }
+  return null;
+}
+
+function gateChannel(atoms, channel) {
+  const current = atoms.filter((a) => a.to == null && a.status !== 'REJECTED');
+  for (const a of current) {
+    if (a.dim === 'geo_multiplier' || a.dim === 'batch_multiplier') continue;
+    const p = parseRate(a.usd);
+    if (p === null) { a.status = 'REJECTED'; a.reason = 'UNPARSABLE'; continue; }
+    if (p === 0n && !/free/.test(channel) && ['input', 'output'].includes(a.dim)) { a.status = 'REJECTED'; a.reason = 'ZERO_PRICE_IN_PAID_CHANNEL'; continue; }
+    if (a.dim === 'cache_read') {
+      const inp = current.find((b) => b.dim === 'input' && keyOf({ ...b, dim: 'x' }) === keyOf({ ...a, dim: 'x' }));
+      if (inp && parseRate(inp.usd) !== null && p > parseRate(inp.usd)) { a.status = 'REJECTED'; a.reason = 'CACHE_READ_ABOVE_INPUT'; }
+    }
+    if (a.mod?.batch) {
+      const std = current.find((b) => !b.mod?.batch && b.dim === a.dim && (b.tier?.gt ?? '') === (a.tier?.gt ?? '') && (b.mod?.ttl ?? null) === (a.mod?.ttl ?? null));
+      if (std && parseRate(std.usd) !== null && p > parseRate(std.usd)) { a.status = 'REJECTED'; a.reason = 'BATCH_ABOVE_STANDARD'; }
+      else if (std && parseRate(std.usd) > 0n) {
+        const r = (p * 1000n) / parseRate(std.usd); // per-mille
+        const siblings = current.filter((b) => b.mod?.batch && b !== a).map((b) => {
+          const s = current.find((c) => !c.mod?.batch && c.dim === b.dim && (c.tier?.gt ?? '') === (b.tier?.gt ?? '') && (c.mod?.ttl ?? null) === (b.mod?.ttl ?? null));
+          return s && parseRate(s.usd) > 0n ? (parseRate(b.usd) * 1000n) / parseRate(s.usd) : null; }).filter((x) => x !== null);
+        if (siblings.length && siblings.every((s) => absBig(s - r) > 150n)) { a.status = 'NEEDS_REVIEW'; a.reason = 'BATCH_RATIO_INCONSISTENT_WITH_SIBLINGS'; }
+      }
+    }
+  }
+}
+
+/**
+ * observations: collector output; previous: { [model_id]: doc }; now: ISO string.
+ * Returns { models, changes, discrepancies, health }.
+ */
+export function consolidate(observations, previous = {}, now = new Date().toISOString()) {
+  const health = observations.map((o) => ({ source: o.source, kind: o.kind, url: o.final_url || o.url, ok: !!o.ok, error: o.error || null,
+    records: o.records?.length || 0, retrieved_at: o.retrieved_at, sha256: o.sha256 || null, extract_sha256: o.extract_sha256 || null, rendered: !!o.rendered }));
+  const failedSources = new Set(observations.filter((o) => !o.ok).map((o) => o.source));
+  const records = [];
+  for (const o of observations) if (o.ok) for (const r of o.records || []) {
+    if (!r.model_id) continue;
+    records.push({ ...r, source: o.source, kind: o.kind, url: o.final_url || o.url, at: o.retrieved_at, sha: o.sha256 });
+  }
+  splitDatedVariants(records);
+  const minCache = new Map(); const vendorMult = new Map();
+  for (const o of observations) if (o.ok) {
+    for (const m of o.min_cacheable || []) minCache.set(m.model_id, { value: m.value, source: o.final_url || o.url, retrieved_at: o.retrieved_at, sha256: o.sha256 });
+    for (const g of o.vendor_multipliers || []) { const v = o.source.split(':')[1]; if (!vendorMult.has(v)) vendorMult.set(v, []); vendorMult.get(v).push({ ...g, url: o.final_url || o.url, at: o.retrieved_at, sha: o.sha256 }); }
+  }
+  const byModel = groupBy(records, (r) => r.model_id);
+  const models = {}; const changes = []; const discrepancies = [];
+  const ids = new Set([...byModel.keys(), ...Object.keys(previous)]);
+  for (const id of ids) {
+    const recs = byModel.get(id) || [];
+    const prev = previous[id] || null;
+    const vendor = recs.find((r) => r.vendor)?.vendor || prev?.vendor || canonicalVendor(id.split('/')[0]);
+    const nameOrder = ['vendor_page', 'vendor_api', 'router', 'dataset', 'benchmark'];
+    const named = recs.filter((r) => r.name).sort((a, b) => nameOrder.indexOf(a.kind) - nameOrder.indexOf(b.kind));
+    const ctxRec = recs.filter((r) => r.context_window).sort((a, b) => nameOrder.indexOf(a.kind) - nameOrder.indexOf(b.kind));
+    const first_seen = { ...(prev?.first_seen || {}) };
+    for (const r of recs) if (!first_seen[r.source]) first_seen[r.source] = now;
+    const doc = {
+      id, vendor, name: named[0]?.name || prev?.name || id.split('/').pop(),
+      aliases: [...new Set([...(prev?.aliases || []), ...recs.map((r) => r.raw_id), ...recs.flatMap((r) => r.aliases || [])])].slice(0, 40),
+      context_window: ctxRec[0]?.context_window || prev?.context_window || null,
+      max_output: recs.find((r) => r.max_output)?.max_output || prev?.max_output || null,
+      release_date: pickReleaseDate(id, recs) || prev?.release_date || null,
+      modalities: recs.find((r) => r.modalities?.input)?.modalities || prev?.modalities || null,
+      quality: recs.find((r) => r.quality)?.quality || prev?.quality || null,
+      first_seen, sources: [...new Set(recs.map((r) => r.source))].sort(),
+      min_cacheable_tokens: minCache.get(id) || prev?.min_cacheable_tokens || null,
+      tier_evidence: [], channels: {}, updated_at: now,
+    };
+    const tiers = new Map();
+    for (const r of recs) for (const d of r.dims || []) if (d.tier?.gt) tiers.set(`${r.source}|${d.tier.gt}`, { source: r.source, channel: r.channel, threshold: d.tier.gt });
+    doc.tier_evidence = [...tiers.values()];
+    // ---- per channel quorum ----
+    const channelIds = new Set([...recs.map((r) => r.channel).filter(Boolean), ...Object.keys(prev?.channels || {})]);
+    for (const channel of channelIds) {
+      const chRecs = recs.filter((r) => r.channel === channel);
+      const authRecs = chRecs.filter((r) => isAuthoritativeFor(r, channel));
+      const secRecs = [...chRecs.filter((r) => !isAuthoritativeFor(r, channel)),
+        ...(channel.startsWith('vendor:') ? recs.filter((r) => r.passthrough && r.channel?.startsWith('router:')) : [])];
+      const fresh = [];
+      const ev = (r, usd) => ({ src: r.source, usd, url: r.url, at: r.at, sha: r.sha });
+      const authByKey = new Map();
+      for (const r of authRecs) for (const d of r.dims) { const k = keyOf(d); if (!authByKey.has(k)) authByKey.set(k, { atom: d, evs: [] }); authByKey.get(k).evs.push(ev(r, d.usd)); }
+      for (const [k, { atom, evs }] of authByKey) {
+        const authValues = new Set(evs.map((e) => e.usd));
+        const sec = secRecs.flatMap((r) => r.dims.filter((d) => keyOf(d, true) === keyOf(atom, true) && ttlCompatible(d, atom)).map((d) => ev(r, d.usd)));
+        const agree = sec.filter((e) => agrees(e.usd, atom.usd)), disagree = sec.filter((e) => !agrees(e.usd, atom.usd));
+        let status = authValues.size > 1 ? 'CONFLICT' : agree.length ? 'VERIFIED' : 'AUTHORITATIVE_SINGLE';
+        if (status !== 'CONFLICT' && !agree.length && new Set(disagree.map((e) => e.src)).size >= 2 && disagree.every((e) => agrees(e.usd, disagree[0].usd))) { // two independent sources, not one source listed twice
+          status = 'CONFLICT'; discrepancies.push({ model: id, channel, key: k, authoritative: atom.usd, secondary: disagree.map((e) => [e.src, e.usd]), at: now });
+        }
+        fresh.push({ ...atom, status, ev: [...evs, ...agree, ...disagree.map((e) => ({ ...e, disagrees: true }))] });
+      }
+      // secondary-only keys, skipped when an authoritative atom already prices that dimension family
+      const secByKey = new Map();
+      for (const r of chRecs.filter((x) => !isAuthoritativeFor(x, channel))) for (const d of r.dims) {
+        if (fresh.some((f) => sameDimFamily(f, d))) continue;
+        const k = keyOf(d); if (!secByKey.has(k)) secByKey.set(k, { atom: d, evs: [] }); secByKey.get(k).evs.push(ev(r, d.usd));
+      }
+      for (const [k, { atom, evs }] of secByKey) {
+        const groups = []; for (const e of evs) { const g = groups.find((x) => agrees(x[0].usd, e.usd)); g ? g.push(e) : groups.push([e]); }
+        groups.sort((a, b) => b.length - a.length);
+        const srcCount = new Set(groups[0].map((e) => e.src)).size;
+        let status = groups.length === 1 ? (srcCount >= 2 ? 'CORROBORATED_SECONDARY' : 'SECONDARY_SINGLE') : groups[0].length > groups[1].length && srcCount >= 2 ? 'CORROBORATED_SECONDARY' : 'CONFLICT';
+        if (status === 'CONFLICT') discrepancies.push({ model: id, channel, key: k, values: evs.map((e) => [e.src, e.usd]), at: now });
+        fresh.push({ ...atom, usd: groups[0][0].usd, status, ev: evs });
+      }
+      // ---- merge with history ----
+      const prevCh = prev?.channels?.[channel];
+      const prevAtoms = prevCh?.atoms || [];
+      const contributedBefore = new Set(prevAtoms.flatMap((a) => (a.ev || []).map((e) => e.src)));
+      const outage = !chRecs.length && [...contributedBefore].some((s) => failedSources.has(s));
+      if (!chRecs.length) { if (prevCh) doc.channels[channel] = { ...prevCh, carried_forward: outage ? 'SOURCE_OUTAGE' : 'NOT_LISTED_THIS_RUN' }; continue; }
+      const atoms = prevAtoms.filter((a) => a.to != null).slice(-HISTORY_CAP);
+      const prevCurrent = new Map(prevAtoms.filter((a) => a.to == null).map((a) => [keyOf(a), a]));
+      for (const f of fresh) {
+        const k = keyOf(f); const old = prevCurrent.get(k); prevCurrent.delete(k);
+        if (old && old.usd === f.usd) { atoms.push({ ...old, status: f.status, ev: f.ev.slice(0, 8) }); continue; }
+        if (old && old.usd !== f.usd) {
+          const big = (() => { const a = parseRate(old.usd), b = parseRate(f.usd); return a > 0n && absBig(b - a) * 100n > a * 60n; })();
+          if (big && !LEDGER_GRADE.has(f.status)) { // hold the previous value until an authoritative source confirms a >60 % move
+            atoms.push({ ...old }); atoms.push({ ...f, from: now, to: null, status: 'NEEDS_REVIEW', reason: 'LARGE_MOVE_UNCONFIRMED', ev: f.ev.slice(0, 8) });
+            discrepancies.push({ model: id, channel, key: k, previous: old.usd, proposed: f.usd, at: now, reason: 'LARGE_MOVE_UNCONFIRMED' });
+            continue;
+          }
+          atoms.push({ ...old, to: now });
+          changes.push({ model: id, channel, dim: f.dim, tier: f.tier, mod: f.mod, old: old.usd, new: f.usd, at: now, status: f.status, sources: [...new Set(f.ev.map((e) => e.src))] });
+        } else if (!old && prevCh) changes.push({ model: id, channel, dim: f.dim, tier: f.tier, mod: f.mod, old: null, new: f.usd, at: now, status: f.status, sources: [...new Set(f.ev.map((e) => e.src))] });
+        atoms.push({ ...f, from: old ? now : (prevCh ? now : now), to: null, ev: f.ev.slice(0, 8) });
+      }
+      for (const [, gone] of prevCurrent) atoms.push({ ...gone, to: now, closed_reason: 'NO_LONGER_PUBLISHED' });
+      const writePremium = authRecs.find((r) => r.write_premium === false) ? false : chRecs.find((r) => r.write_premium === false) && !atoms.some((a) => a.dim === 'cache_write' && a.to == null) ? false : undefined;
+      if (channel.startsWith('vendor:') && vendorMult.has(vendor) && authRecs.length) {
+        for (const g of vendorMult.get(vendor)) atoms.push({ dim: 'geo_multiplier', mult: g.mult, usd: null, tier: null, mod: { batch: false, geo: g.geo, ttl: null, svc: 'standard' },
+          from: atoms.find((a) => a.dim === 'geo_multiplier' && a.mod?.geo === g.geo)?.from || now, to: null, status: 'AUTHORITATIVE_SINGLE', scope_excerpt: g.excerpt, ev: [{ src: `vendor:${vendor}`, usd: g.mult, url: g.url, at: g.at, sha: g.sha }] });
+      }
+      gateChannel(atoms, channel);
+      const cur = atoms.filter((a) => a.to == null && a.dim !== 'geo_multiplier');
+      const statuses = cur.map((a) => a.status);
+      const status = statuses.length ? statuses.sort((a, b) => (STATUS_RANK[a] ?? 5) - (STATUS_RANK[b] ?? 5)).find((s) => s !== 'REJECTED' && s !== 'NEEDS_REVIEW') || 'REJECTED' : 'EMPTY';
+      // channel status = weakest ledger-relevant core dimension (input/output) status
+      const core = cur.filter((a) => (a.dim === 'input' || a.dim === 'output') && !a.mod?.batch && (a.mod?.svc || 'standard') === 'standard');
+      const coreStatus = core.length ? core.map((a) => a.status).sort((a, b) => (STATUS_RANK[b] ?? 5) - (STATUS_RANK[a] ?? 5))[0] : status;
+      doc.channels[channel] = { status: coreStatus, write_premium: writePremium, atoms: dedupeHistory(atoms), retrieved_at: now };
+    }
+    const chStatuses = Object.values(doc.channels).map((c) => c.status);
+    doc.best_status = chStatuses.sort((a, b) => (STATUS_RANK[a] ?? 5) - (STATUS_RANK[b] ?? 5))[0] || 'DISCOVERED';
+    if (!Object.keys(doc.channels).length && !recs.some((r) => r.discovery) && !prev) continue;
+    models[id] = doc;
+  }
+  return { models, changes, discrepancies, health };
+}
+
+function dedupeHistory(atoms) {
+  const seen = new Set(); const out = [];
+  for (const a of atoms) { const k = keyOf(a) + '|' + a.from + '|' + (a.to ?? '') + '|' + a.usd; if (seen.has(k)) continue; seen.add(k); out.push(a); }
+  return out;
+}
+
+// ---------- derived documents ----------
+export function headline(doc) {
+  const chs = Object.keys(doc.channels || {});
+  const pref = [`vendor:${doc.vendor}`, ...chs.filter((c) => LEDGER_GRADE.has(doc.channels[c].status)), ...chs];
+  const ch = pref.find((c) => doc.channels[c]);
+  if (!ch) return { ch: null, h: null, tiered: false };
+  const cur = (doc.channels[ch].atoms || []).filter((a) => a.to == null && !a.mod?.batch && (a.mod?.geo || 'global') === 'global' && (a.mod?.svc || 'standard') === 'standard' && !['REJECTED', 'CONFLICT', 'NEEDS_REVIEW'].includes(a.status));
+  const base = (dim, ttl) => cur.find((a) => a.dim === dim && !a.tier?.gt && (ttl === undefined || (a.mod?.ttl ?? null) === ttl || ttl === 'any'))?.usd ?? null;
+  return { ch, status: doc.channels[ch].status, tiered: cur.some((a) => a.tier?.gt || a.tier?.lte) || (doc.tier_evidence || []).length > 0,
+    h: { input: base('input'), output: base('output'), cache_read: base('cache_read'), cache_write: base('cache_write', '5m') ?? base('cache_write', null) ?? base('cache_write', 'any') } };
+}
+
+export function indexEntry(doc) {
+  const hl = headline(doc);
+  const nSrc = (doc.sources || []).length, nCh = Object.keys(doc.channels || {}).length;
+  return { id: doc.id, vendor: doc.vendor, name: doc.name, aliases: (doc.aliases || []).slice(0, 8), ctx: doc.context_window, mo: doc.max_output,
+    rel: doc.release_date?.value ?? null, st: doc.best_status, ch: hl.ch, chs: nCh, h: hl.h, tiered: hl.tiered,
+    q: doc.quality?.intelligence_index ?? null, pop: nSrc * 2 + Math.min(nCh, 10) + (doc.quality ? 3 : 0),
+    fs: Object.values(doc.first_seen || {}).sort()[0] || null, upd: doc.updated_at };
+}
+
+/** Vendor-first discovery radar: first sighting per source and how far the vendor's own listing led aggregators. */
+export function radar(models, now, days = 30) {
+  const cutoff = Date.parse(now) - days * 86400e3; const out = [];
+  for (const d of Object.values(models)) {
+    const fs = d.first_seen || {}; const times = Object.values(fs).map(Date.parse).filter(Number.isFinite);
+    if (!times.length || Math.min(...times) < cutoff) continue;
+    const vendorT = Object.entries(fs).filter(([s]) => s.startsWith('vendor')).map(([, t]) => Date.parse(t));
+    const aggT = Object.entries(fs).filter(([s]) => !s.startsWith('vendor')).map(([, t]) => Date.parse(t));
+    const v = vendorT.length ? Math.min(...vendorT) : null, a = aggT.length ? Math.min(...aggT) : null;
+    out.push({ id: d.id, vendor: d.vendor, name: d.name, first_seen_at: new Date(Math.min(...times)).toISOString(), first_seen_by: Object.entries(fs).sort((x, y) => Date.parse(x[1]) - Date.parse(y[1]))[0][0],
+      vendor_first_seen_at: v ? new Date(v).toISOString() : null, aggregator_first_seen_at: a ? new Date(a).toISOString() : null,
+      vendor_lead_hours: v && a ? Math.round((a - v) / 36e5) : null, priced: Object.values(d.channels || {}).some((c) => LEDGER_GRADE.has(c.status)), status: d.best_status, context_window: d.context_window });
+  }
+  return out.sort((x, y) => Date.parse(y.first_seen_at) - Date.parse(x.first_seen_at));
+}
+
+export function facts(models, health, { now, tools = [], dualNode = {} } = {}) {
+  const docs = Object.values(models);
+  const byStatus = {}; for (const d of docs) byStatus[d.best_status] = (byStatus[d.best_status] || 0) + 1;
+  const vendors = new Set(docs.map((d) => d.vendor)); const channels = new Set(docs.flatMap((d) => Object.keys(d.channels || {})));
+  let atomsCurrent = 0, atomsHistory = 0, tiered = 0;
+  for (const d of docs) { let t = false; for (const c of Object.values(d.channels || {})) for (const a of c.atoms || []) { if (a.to == null) atomsCurrent++; else atomsHistory++; if (a.tier?.gt || a.tier?.lte) t = true; } if (t) tiered++; }
+  const ledgerGrade = docs.filter((d) => Object.values(d.channels || {}).some((c) => LEDGER_GRADE.has(c.status))).length;
+  return { generated_at: now, data_epoch: now, models_total: docs.length, models_ledger_grade: ledgerGrade, models_by_status: byStatus,
+    models_with_tiers: tiered, vendors: vendors.size, channels: channels.size, atoms_current: atomsCurrent, atoms_history: atomsHistory,
+    sources: health.filter((h) => h.error !== 'NOT_CONFIGURED').map((h) => ({ ...h, dual_node: dualNode[h.source] || 'SINGLE_NODE' })), sources_ok: health.filter((h) => h.ok).length, sources_total: health.filter((h) => h.error !== 'NOT_CONFIGURED').length, sources_not_configured: health.filter((h) => h.error === 'NOT_CONFIGURED').map((h) => h.source),
+    tools_count: tools.length, tool_names: tools };
+}

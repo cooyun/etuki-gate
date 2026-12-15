@@ -1,0 +1,550 @@
+// Source adapters: vendor pricing pages and model-list APIs first, public datasets and routers as auxiliaries.
+// Each adapter returns an Observation { source, kind, url, retrieved_at, sha256, extract_sha256, ok, error, records[] }.
+// Only source locations live here (configuration). Every model, price, tier and date comes from the fetched bytes.
+import { canonicalId, canonicalVendor, classifyChannel, modelSlug, vendorFromModelName, idModifiers } from './resolve.mjs';
+import { toScaled, fromScaled, RATE_SCALE } from './decimal.mjs';
+
+export const VENDOR_PAGES = [
+  { vendor: 'anthropic', kind: 'pricing', url: 'https://platform.claude.com/docs/en/about-claude/pricing' },
+  { vendor: 'anthropic', kind: 'min_cacheable', url: 'https://platform.claude.com/docs/en/build-with-claude/prompt-caching' },
+  { vendor: 'openai', kind: 'pricing', url: 'https://developers.openai.com/api/docs/pricing?lang=en' },
+  { vendor: 'google', kind: 'pricing', url: 'https://aistudio.google.com/docs/pricing.md' },
+  { vendor: 'deepseek', kind: 'pricing', url: 'https://api-docs.deepseek.com/quick_start/pricing' },
+  { vendor: 'mistral', kind: 'pricing', url: 'https://mistral.ai/pricing' },
+  { vendor: 'xai', kind: 'pricing', url: 'https://docs.x.ai/docs/models.md' },
+  { vendor: 'moonshot', kind: 'pricing', url: 'https://platform.moonshot.ai/docs/pricing/chat' },
+  { vendor: 'zhipu', kind: 'pricing', url: 'https://docs.z.ai/guides/overview/pricing' },
+  { vendor: 'cohere', kind: 'pricing', url: 'https://cohere.com/pricing' },
+];
+// Vendor model lists: discovery only (ids, created dates, context). Keys stay on the collector host.
+export const VENDOR_MODEL_APIS = [
+  { vendor: 'openai', url: 'https://api.openai.com/v1/models', auth: 'bearer', env: 'DISCOVERY_KEY_OPENAI' },
+  { vendor: 'anthropic', url: 'https://api.anthropic.com/v1/models?limit=1000', auth: 'anthropic', env: 'DISCOVERY_KEY_ANTHROPIC' },
+  { vendor: 'google', url: 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000', auth: 'query', env: 'DISCOVERY_KEY_GEMINI' },
+  { vendor: 'deepseek', url: 'https://api.deepseek.com/models', auth: 'bearer', env: 'DISCOVERY_KEY_DEEPSEEK' },
+  { vendor: 'mistral', url: 'https://api.mistral.ai/v1/models', auth: 'bearer', env: 'DISCOVERY_KEY_MISTRAL' },
+  { vendor: 'xai', url: 'https://api.x.ai/v1/models', auth: 'bearer', env: 'DISCOVERY_KEY_XAI' },
+  { vendor: 'moonshot', url: 'https://api.moonshot.ai/v1/models', auth: 'bearer', env: 'DISCOVERY_KEY_MOONSHOT' },
+  { vendor: 'alibaba', url: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models', auth: 'bearer', env: 'DISCOVERY_KEY_DASHSCOPE' },
+  { vendor: 'zhipu', url: 'https://api.z.ai/api/paas/v4/models', auth: 'bearer', env: 'DISCOVERY_KEY_ZHIPU' },
+  { vendor: 'cohere', url: 'https://api.cohere.com/v1/models?page_size=1000', auth: 'bearer', env: 'DISCOVERY_KEY_COHERE' },
+];
+export const AUX_SOURCES = [
+  { id: 'openrouter', kind: 'router', url: 'https://openrouter.ai/api/v1/models' },
+  { id: 'litellm', kind: 'dataset', url: 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json' },
+  { id: 'models.dev', kind: 'dataset', url: 'https://models.dev/api.json' },
+  { id: 'helicone', kind: 'dataset', url: 'https://www.helicone.ai/api/llm-costs' },
+  { id: 'artificialanalysis', kind: 'benchmark', url: 'https://artificialanalysis.ai/api/v2/data/llms/models', env: 'ARTIFICIAL_ANALYSIS_API_KEY' },
+];
+
+const enc = new TextEncoder();
+export async function sha256Hex(text) {
+  const buf = await globalThis.crypto.subtle.digest('SHA-256', typeof text === 'string' ? enc.encode(text) : text);
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+export function stableStringify(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']';
+  return '{' + Object.keys(v).filter((k) => v[k] !== undefined).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(v[k])).join(',') + '}';
+}
+
+// per-token -> per-1M decimal string (exact)
+export function perTokenToPerM(v) {
+  const n = toScaled(v, RATE_SCALE + 6);
+  return n === null ? null : fromScaled(n, RATE_SCALE);
+}
+export function perMToPerM(v) { const n = toScaled(v, RATE_SCALE); return n === null ? null : fromScaled(n, RATE_SCALE); }
+export function perKToPerM(v) { const n = toScaled(v, RATE_SCALE - 3); return n === null ? null : fromScaled(n, RATE_SCALE); }
+
+const dimAtom = (dim, usd, extra = {}) => (usd === null || usd === undefined ? null : {
+  dim, usd, tier: extra.tier || null, mod: { batch: !!extra.batch, geo: extra.geo || 'global', ttl: extra.ttl ?? null, svc: extra.svc || 'standard' },
+});
+const countStr = (v) => (v === null || v === undefined || v === '' ? null : /^\d+$/.test(String(v)) ? String(v) : Number.isFinite(Number(v)) && Number(v) >= 0 ? String(Math.round(Number(v))) : null);
+const isoDate = (v) => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = typeof v === 'number' ? (v < 1e12 ? v * 1000 : v) : Date.parse(v);
+  return Number.isFinite(n) ? new Date(n).toISOString().slice(0, 10) : null;
+};
+
+// ---------- auxiliary JSON parsers ----------
+/** Endpoint region of a cloud model id. global.=base price; us./eu./apac.=geo; a bare in-region id is 'regional' only when a global. sibling exists. */
+export function regionOf(rawId, channel, hasGlobalSibling = false) {
+  const k = String(rawId || '').toLowerCase();
+  const tail = k.split('/').pop();
+  const p = /^(global|us|eu|apac|jp|au|ca|us-gov)\./.exec(tail)?.[1];
+  if (p) return p === 'global' ? 'global' : p;
+  const path = /\/((?:us|eu|ap|ca|sa|me|af)[a-z-]*-\d)\//.exec(k)?.[1];
+  if (path) return path;
+  if (hasGlobalSibling && /^cloud:/.test(channel || '') && /^[a-z0-9-]+\.[a-z]/.test(tail)) return 'regional';
+  return 'global';
+}
+const globalSiblings = (ids) => new Set(ids.map((x) => String(x).toLowerCase().split('/').pop()).filter((t) => t.startsWith('global.')).map((t) => t.slice(7)));
+const bareTail = (x) => String(x).toLowerCase().split('/').pop().replace(/^(?:us|eu|apac|jp|au|ca|us-gov)\./, '');
+
+export function parseOpenRouter(json) {
+  const out = [];
+  for (const m of json?.data || []) {
+    if (!m?.id || typeof m.id !== 'string') continue;
+    const p = m.pricing || {};
+    const vendor = canonicalVendor(m.id.split('/')[0]) || vendorFromModelName(m.id);
+    const mods = idModifiers(m.id);
+    const dims = [
+      dimAtom('input', perTokenToPerM(p.prompt), { batch: mods.batch }), dimAtom('output', perTokenToPerM(p.completion), { batch: mods.batch }),
+      dimAtom('cache_read', perTokenToPerM(p.input_cache_read), { batch: mods.batch }), dimAtom('cache_write', perTokenToPerM(p.input_cache_write), { batch: mods.batch }),
+    ].filter(Boolean);
+    out.push({ raw_id: m.id, vendor, model_id: canonicalId(m.id.replace(/:(batch|free|thinking|extended|beta)$/, ''), vendor), name: m.name || null,
+      channel: mods.free ? 'router:openrouter-free' : 'router:openrouter', context_window: countStr(m.context_length),
+      max_output: countStr(m.top_provider?.max_completion_tokens), release_date: isoDate(m.created),
+      modalities: { input: m.architecture?.input_modalities || null, output: m.architecture?.output_modalities || null }, dims, passthrough: true });
+  }
+  return out;
+}
+
+export function parseLiteLLM(json) {
+  const out = [];
+  const gs = globalSiblings(Object.keys(json || {}));
+  for (const [key, v] of Object.entries(json || {})) {
+    if (key === 'sample_spec' || !v || typeof v !== 'object') continue;
+    if (v.mode && !['chat', 'completion', 'responses', undefined].includes(v.mode)) continue;
+    const provider = v.litellm_provider || key.split('/')[0];
+    const bare = key.includes('/') ? key.split('/').slice(1).join('/') : key;
+    const vendor = vendorFromModelName(modelSlug(bare)) || canonicalVendor(provider);
+    const mods = idModifiers(bare);
+    const channel = classifyChannel(provider, vendor);
+    const dims = [];
+    const tiers = new Map(); // threshold -> {input, output, cache_read, cache_write}
+    for (const [k, val] of Object.entries(v)) {
+      const t = /^(input_cost_per_token|output_cost_per_token|cache_read_input_token_cost|cache_creation_input_token_cost)_above_(\d+)(k|m)?_tokens$/.exec(k);
+      if (t) { const thr = String(BigInt(t[2]) * (t[3] === 'k' ? 1000n : t[3] === 'm' ? 1000000n : 1n)); const e = tiers.get(thr) || {}; e[t[1]] = val; tiers.set(thr, e); }
+    }
+    const thresholds = [...tiers.keys()].sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
+    const firstThr = thresholds[0] || null;
+    const baseTier = firstThr ? { basis: 'prompt_tokens', gt: null, lte: firstThr } : null;
+    const has1h = v.cache_creation_input_token_cost_above_1hr != null;
+    const push = (dim, field, extra = {}) => { const a = dimAtom(dim, perTokenToPerM(v[field]), { tier: baseTier, ...extra }); if (a) dims.push(a); };
+    push('input', 'input_cost_per_token', { batch: mods.batch }); push('output', 'output_cost_per_token', { batch: mods.batch });
+    push('cache_read', 'cache_read_input_token_cost'); push('cache_write', 'cache_creation_input_token_cost', { ttl: has1h ? '5m' : null });
+    if (has1h) push('cache_write', 'cache_creation_input_token_cost_above_1hr', { ttl: '1h' });
+    if (v.input_cost_per_token_batches != null) dims.push(dimAtom('input', perTokenToPerM(v.input_cost_per_token_batches), { batch: true, tier: baseTier }));
+    if (v.output_cost_per_token_batches != null) dims.push(dimAtom('output', perTokenToPerM(v.output_cost_per_token_batches), { batch: true, tier: baseTier }));
+    thresholds.forEach((thr, i) => {
+      const e = tiers.get(thr); const tier = { basis: 'prompt_tokens', gt: thr, lte: thresholds[i + 1] || null };
+      const map = { input_cost_per_token: 'input', output_cost_per_token: 'output', cache_read_input_token_cost: 'cache_read', cache_creation_input_token_cost: 'cache_write' };
+      for (const [f, dim] of Object.entries(map)) if (e[f] != null) dims.push(dimAtom(dim, perTokenToPerM(e[f]), { tier, ttl: dim === 'cache_write' && has1h ? '5m' : null }));
+    });
+    // Regional endpoints (Bedrock us./eu./apac., in-region ids, region paths) carry their own price, e.g. a 10% premium over global.
+    const region = regionOf(key, channel, gs.has(bareTail(key)));
+    if (region !== 'global') for (const d of dims) if (d) d.mod.geo = region;
+    out.push({ raw_id: key, vendor, model_id: canonicalId(bare, vendor), name: null, channel, context_window: countStr(v.max_input_tokens ?? v.max_tokens),
+      max_output: countStr(v.max_output_tokens), release_date: null, dims: dims.filter(Boolean),
+      tier_thresholds: thresholds, modalities: { input: v.supports_vision ? ['text', 'image'] : ['text'], output: ['text'] } });
+  }
+  return out;
+}
+
+export function parseModelsDev(json) {
+  const out = [];
+  const gs = globalSiblings(Object.values(json || {}).flatMap((pv) => Object.entries(pv?.models || {}).map(([mid, m]) => m?.id || mid)));
+  for (const [pid, prov] of Object.entries(json || {})) {
+    for (const [mid, m] of Object.entries(prov?.models || {})) {
+      const bare = m.id || mid;
+      const vendor = vendorFromModelName(modelSlug(bare)) || canonicalVendor(pid);
+      const channel = classifyChannel(pid, vendor);
+      const c = m.cost || {};
+      const tierKey = Object.keys(c).find((k) => /^context_over_(\d+)(k|m)?$/.test(k));
+      let thr = null;
+      if (tierKey) { const t = /^context_over_(\d+)(k|m)?$/.exec(tierKey); thr = String(BigInt(t[1]) * (t[2] === 'k' ? 1000n : t[2] === 'm' ? 1000000n : 1n)); }
+      const baseTier = thr ? { basis: 'prompt_tokens', gt: null, lte: thr } : null;
+      const dims = [dimAtom('input', perMToPerM(c.input), { tier: baseTier }), dimAtom('output', perMToPerM(c.output), { tier: baseTier }),
+        dimAtom('cache_read', perMToPerM(c.cache_read), { tier: baseTier }), dimAtom('cache_write', perMToPerM(c.cache_write), { tier: baseTier })];
+      if (thr) { const o = c[tierKey] || {}; const tier = { basis: 'prompt_tokens', gt: thr, lte: null };
+        dims.push(dimAtom('input', perMToPerM(o.input), { tier }), dimAtom('output', perMToPerM(o.output), { tier }), dimAtom('cache_read', perMToPerM(o.cache_read), { tier }), dimAtom('cache_write', perMToPerM(o.cache_write), { tier })); }
+      const region = regionOf(bare, channel, gs.has(bareTail(bare)));
+      if (region !== 'global') for (const d of dims) if (d) d.mod.geo = region;
+      out.push({ raw_id: `${pid}/${bare}`, vendor, model_id: canonicalId(bare, vendor), name: m.name || null, channel,
+        context_window: countStr(m.limit?.context), max_output: countStr(m.limit?.output), release_date: isoDate(m.release_date),
+        modalities: m.modalities || null, dims: dims.filter(Boolean), tier_thresholds: thr ? [thr] : [] });
+    }
+  }
+  return out;
+}
+
+export function parseHelicone(json) {
+  const rows = Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : [];
+  const out = [];
+  for (const r of rows) {
+    if (!r?.model || r.operator === 'includes') continue; // pattern rows are not model identities
+    const vendor = vendorFromModelName(modelSlug(r.model)) || canonicalVendor(r.provider);
+    const channel = classifyChannel(r.provider, vendor);
+    const dims = [dimAtom('input', perMToPerM(r.input_cost_per_1m)), dimAtom('output', perMToPerM(r.output_cost_per_1m)),
+      dimAtom('cache_read', perMToPerM(r.prompt_cache_read_per_1m)), dimAtom('cache_write', perMToPerM(r.prompt_cache_write_per_1m))].filter(Boolean);
+    out.push({ raw_id: `${r.provider}/${r.model}`, vendor, model_id: canonicalId(r.model, vendor), name: null, channel, dims });
+  }
+  return out;
+}
+
+export function parseArtificialAnalysis(json) {
+  const out = [];
+  for (const m of json?.data || []) {
+    const vendor = canonicalVendor(m.model_creator?.slug || m.model_creator?.name) || vendorFromModelName(m.slug);
+    const ev = m.evaluations || {};
+    out.push({ raw_id: m.slug || m.id, vendor, model_id: canonicalId(m.slug || m.name, vendor), name: m.name || null, channel: null, dims: [],
+      release_date: isoDate(m.release_date),
+      quality: { intelligence_index: ev.artificial_analysis_intelligence_index ?? null, coding_index: ev.artificial_analysis_coding_index ?? null,
+        output_tokens_per_second: m.median_output_tokens_per_second ?? null, source: 'artificialanalysis' } });
+  }
+  return out;
+}
+
+export function parseVendorModelList(vendor, json) {
+  const list = json?.data || json?.models || [];
+  return list.filter((m) => m && (m.id || m.name)).map((m) => {
+    const raw = String(m.id || m.name).replace(/^models\//, '');
+    return { raw_id: raw, vendor, model_id: canonicalId(raw, vendor), name: m.display_name || m.displayName || m.name || null,
+      channel: null, dims: [], release_date: isoDate(m.created_at || m.created), context_window: countStr(m.inputTokenLimit ?? m.context_window ?? m.context_length),
+      max_output: countStr(m.outputTokenLimit ?? m.max_output_tokens), discovery: true };
+  });
+}
+
+// ---------- vendor HTML tables ----------
+const ENT = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'", '#x27': "'", ndash: '-', mdash: '-', le: '<=', ge: '>=', times: 'x' };
+const decode = (s) => s.replace(/&(#x?[0-9a-f]+|[a-z]+\d*);/gi, (m, e) => (ENT[e.toLowerCase()] ?? (e[0] === '#' ? String.fromCodePoint(e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)) : m)));
+const TAG = /<(?:[^>"']|"[^"]*"|'[^']*')*>/g; // tags whose quoted attributes may contain '>'
+const textOf = (html) => decode(html.replace(/<(script|style|svg|noscript|template)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<br\s*\/?>/gi, '\n')
+  .replace(/<(p|div|li|h\d|ul|ol)\b/gi, '\n$&').replace(/<\/(p|div|li|span|h\d|td|th|tr|sup|a)>/gi, '$&\n').replace(TAG, ' ')).replace(/[ \t\f\r]+/g, ' ').replace(/ *\n */g, '\n').trim();
+const firstLine = (s) => String(s || '').split('\n').map((x) => x.trim()).find(Boolean) || '';
+const cleanHeading = (h) => firstLine(textOf(h)).replace(/\s*(link|#|¶)$/i, '').trim();
+const SVC_WORDS = /^(standard|batch|flex|priority|fast|ultrafast|scale|off-?peak|peak)$/i;
+
+/**
+ * Convert Markdown / Markdoc (docs sites that publish page.md) into minimal HTML: headings, pipe tables,
+ * Markdoc {% table %} blocks (rows split by ---, cells by "* ") and {% tab title="…" %} panes.
+ */
+export function markdownToHtml(md) {
+  const esc = (t) => String(t).replace(/\\([$|*_])/g, '$1').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/&lt;br\s*\/?&gt;/gi, '<br>');
+  const inline = (t) => esc(String(t).replace(/\{%\s*sup\s*%\}[\s\S]*?\{%\s*\/sup\s*%\}/g, '').replace(/\{%[^%]*%\}/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*`]+/g, '').trim());
+  const lines = String(md || '').replace(/\r/g, '').split('\n'); const out = [];
+  const cells = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split(/(?<!\\)\|/).map((c) => c.trim());
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    const h = /^\s*(#{1,4})\s+(.*)$/.exec(l);
+    if (h) { out.push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`); continue; }
+    const tab = /\{%\s*tab\s+title="([^"]+)"/.exec(l);
+    if (tab) { out.push(`<div data-value="${esc(tab[1].toLowerCase().replace(/\s+/g, '-'))}">`); continue; }
+    if (/\{%\s*\/tab\s*%\}/.test(l)) { out.push('</div>'); continue; }
+    if (/\{%\s*table\b[^%]*%\}/.test(l)) {
+      const rows = []; let row = [], cell = null;
+      for (i++; i < lines.length && !/\{%\s*\/table\s*%\}/.test(lines[i]); i++) {
+        const t = lines[i];
+        if (/^\s*---\s*$/.test(t)) { if (cell !== null) row.push(cell); if (row.length) rows.push(row); row = []; cell = null; continue; }
+        const c = /^\s*\*\s+(.*)$/.exec(t);
+        if (c) { if (cell !== null) row.push(cell); cell = c[1]; } else if (cell !== null && t.trim()) cell += '\n' + t.trim();
+      }
+      if (cell !== null) row.push(cell); if (row.length) rows.push(row);
+      out.push(`<table>${rows.map((r, k) => `<tr>${r.map((x) => `<t${k ? 'd' : 'h'}>${x.split('\n').map(inline).join('<br>')}</t${k ? 'd' : 'h'}>`).join('')}</tr>`).join('')}</table>`);
+      continue;
+    }
+    if (/^\s*\|.*\|\s*$/.test(l) && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1] || '')) {
+      const rows = [`<tr>${cells(l).map((c) => `<th>${esc(c)}</th>`).join('')}</tr>`]; i += 2;
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) { rows.push(`<tr>${cells(lines[i]).map((c) => `<td>${esc(c)}</td>`).join('')}</tr>`); i++; }
+      i--; out.push(`<table>${rows.join('')}</table>`); continue;
+    }
+    if (l.trim() && !/^\s*\{%[^%]*%\}\s*$/.test(l)) out.push(`<p>${inline(l)}</p>`);
+  }
+  return out.join('\n');
+}
+
+export function extractTables(html) {
+  const tables = [];
+  const re = /<table[\s\S]*?<\/table>/gi; let m;
+  while ((m = re.exec(html))) {
+    const near = html.slice(Math.max(0, m.index - 4000), m.index);
+    const far = html.slice(Math.max(0, m.index - 60000), m.index);
+    const heads = [...far.matchAll(/<h([1-4])\b[^>]*>([\s\S]*?)<\/h\1>/gi)].map((h) => cleanHeading(h[2])).filter(Boolean);
+    // Tab/pane of this table: the nearest service-tier marker before it (data-value="batch", props {"tier":[0,"batch"]}, …).
+    let tab = null, at = -1;
+    for (const mm of far.matchAll(/(?:data-value|data-state|data-tab|aria-label|value)="([A-Za-z-]{3,12})"|(?:"|&quot;)tier(?:"|&quot;):\[0,(?:"|&quot;)([A-Za-z-]{3,12})(?:"|&quot;)/g)) {
+      const v = (mm[1] || mm[2] || '').toLowerCase();
+      if (SVC_WORDS.test(v) && mm.index > at && !far.slice(mm.index).includes('</table>')) { at = mm.index; tab = v; } // marker must belong to this table's pane
+    }
+    const context = textOf(near.slice(-1500)).replace(/\n/g, ' ');
+    const grid = []; const pending = [];
+    for (const r of m[0].matchAll(/<tr[\s\S]*?<\/tr>/gi)) {
+      const cells = [...r[0].matchAll(/<t([hd])((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/t\1>/gi)].map((c) => ({
+        text: textOf(c[3]), head: c[1] === 'h',
+        cs: Math.min(12, Number(/colspan="?(\d+)/i.exec(c[2])?.[1] || 1)), rs: Math.min(50, Number(/rowspan="?(\d+)/i.exec(c[2])?.[1] || 1)) }));
+      if (!cells.length) continue;
+      const row = []; let col = 0, k = 0;
+      while (k < cells.length || pending.slice(col).some((p) => p && p.left > 0)) {
+        if (pending[col] && pending[col].left > 0) { row[col] = pending[col].cell; pending[col].left--; col++; continue; }
+        if (k >= cells.length) { col++; if (col > 60) break; continue; }
+        const c = cells[k++];
+        for (let j = 0; j < c.cs; j++) { row[col + j] = c; if (c.rs > 1) pending[col + j] = { cell: c, left: c.rs - 1 }; }
+        col += c.cs;
+      }
+      grid.push(Array.from({ length: row.length }, (_, i) => row[i] || { text: '', head: false }));
+    }
+    tables.push({ heading: heads[heads.length - 1] || '', headings: heads.slice(-3), context, tab, rows: grid });
+  }
+  return tables;
+}
+
+const DIM_RULES = [
+  ['cache_storage_hour', /(storage)/i],
+  ['cache_read', /(cache[sd]?\s*(hit|read|input)|cached\s*input|hits?\s*(&|and)\s*refresh|cache\s*hit|context\s*caching|cache\s*price|缓存(输入|命中|读取))/i],
+  ['cache_write', /(cache\s*(write|creation)|cache\s*writes?|\bwrites?\b|缓存写入)/i],
+  ['output', /(output|completion|输出)/i],
+  ['input', /(input|prompt|输入)/i],
+];
+const UNIT = { m: 'm', min: 'm', mins: 'm', minute: 'm', minutes: 'm', h: 'h', hr: 'h', hrs: 'h', hour: 'h', hours: 'h', d: 'd', day: 'd', days: 'd' };
+function ttlFrom(l) {
+  if (/one hour/i.test(l)) return '1h';
+  const m = /(\d+)\s*-?\s*(minutes?|mins?|hours?|hrs?|days?|m|h|d)\b/i.exec(l);
+  return m ? `${Number(m[1])}${UNIT[m[2].toLowerCase()]}` : null;
+}
+/** Map a row/column label to {dim, ttl}. TTLs are read from the label itself (5m, 1h, 30m, 12h, …). */
+export function dimFromLabel(label) {
+  const l = String(label || '');
+  if (/\bfree\b/i.test(l) && !/paid/i.test(l)) return null;
+  for (const [dim, re] of DIM_RULES) if (re.test(l)) {
+    if (dim === 'cache_write' && !/(cache|write|缓存)/i.test(l)) continue;
+    return { dim, ttl: dim === 'cache_write' ? ttlFrom(l) : null };
+  }
+  return null;
+}
+
+const NUM = String.raw`([0-9]+(?:[.,][0-9]+)*)\s*(k|m|thousand|million)?`;
+function thresholdFrom(text) {
+  const m = new RegExp(String.raw`(<=|≤|>=|≥|<|>|up to|under|below|less than|over|above|greater than|more than|exceeding|reaches|at least)\s*${NUM}\s*(?:(?:input|prompt|context)\s*)?tokens?`, 'i').exec(text);
+  if (!m) return null;
+  let n = Number(m[2].replace(/,/g, '')); const u = (m[3] || '').toLowerCase();
+  if (u === 'k' || u === 'thousand') n *= 1e3; if (u === 'm' || u === 'million') n *= 1e6;
+  if (!Number.isFinite(n) || n <= 0) return null;
+  n = Math.round(n);
+  const op = m[1].toLowerCase();
+  // Tiers are stored as gt/lte. "< N" and ">= N" put the boundary at N-1; "<= N", "up to N", "> N", "over N" at N.
+  if (op === '<' || op === 'under' || op === 'below' || op === 'less than') return { threshold: String(n - 1), side: 'lte' };
+  if (op === '>=' || op === '≥' || op === 'reaches' || op === 'at least') return { threshold: String(n - 1), side: 'gt' };
+  if (op === '<=' || op === '≤' || op === 'up to') return { threshold: String(n), side: 'lte' };
+  return { threshold: String(n), side: 'gt' };
+}
+function unitScale(text) { if (/per\s*1\s*k\b|\/\s*1k\b|per\s*thousand/i.test(text)) return 'k'; return 'm'; }
+const nonTokenUnit = (t) => /\$\s*[0-9.,]+\s*(?:\/|per)\s*(?:1\s*)?(?:minute|min|second|sec|hour|hr|image|call|request|page|char|query|search)/i.test(t) && !/tokens?\s*per\s*hour/i.test(t);
+
+/** Parse one cell into [{usd, tier}] (one or more prices with optional context-size conditions). */
+export function parsePriceCell(text, columnText = '') {
+  const t = String(text || '');
+  if (!/\$|usd|¥|￥/i.test(t)) return [];
+  if (nonTokenUnit(t)) return []; // per-minute / per-call prices are not token rates
+  const parts = [...t.matchAll(/(?:\$|usd\s*)\s*([0-9]+(?:\.[0-9]+)?)/gi)];
+  if (!parts.length) return [];
+  const scale = unitScale(t + ' ' + columnText);
+  const out = [];
+  parts.forEach((p, i) => {
+    const seg = t.slice(p.index, i + 1 < parts.length ? parts[i + 1].index : undefined);
+    const thr = thresholdFrom(seg) || (parts.length === 1 ? thresholdFrom(columnText) : null);
+    const usd = scale === 'k' ? perKToPerM(p[1]) : perMToPerM(p[1]);
+    if (usd !== null) out.push({ usd, thr });
+  });
+  const tiered = out.filter((o) => o.thr);
+  if (tiered.length >= 2 || (tiered.length === 1 && out.length === 2)) {
+    const thr = (tiered.find((o) => o.thr.side === 'lte') || tiered[0]).thr.threshold;
+    return out.map((o, i) => ({ usd: o.usd, tier: o.thr?.side === 'gt' || (!o.thr && i > 0) ? { basis: 'prompt_tokens', gt: thr, lte: null } : { basis: 'prompt_tokens', gt: null, lte: thr } }));
+  }
+  if (out.length === 1 && out[0].thr) return [{ usd: out[0].usd, tier: out[0].thr.side === 'gt' ? { basis: 'prompt_tokens', gt: out[0].thr.threshold, lte: null } : { basis: 'prompt_tokens', gt: null, lte: out[0].thr.threshold } }];
+  return out.length ? [{ usd: out[0].usd, tier: null }] : [];
+}
+
+function svcFrom(text) {
+  const t = String(text || '').toLowerCase();
+  if (/off-?peak/.test(t)) return { batch: false, svc: 'off_peak' };
+  if (/\bbatch\b/.test(t)) return { batch: true, svc: 'standard' };
+  for (const s of ['ultrafast', 'fast', 'flex', 'priority', 'scale']) if (new RegExp(`\\b${s}\\b`).test(t)) return { batch: false, svc: s };
+  return { batch: false, svc: 'standard' };
+}
+const modelLabelOk = (label, vendor) => {
+  const l = firstLine(label).toLowerCase();
+  if (!l || l.length > 80 || /^(model|models|name|feature|features|tier|price|pricing|context|input|output|category|modality|details?)\b/.test(l)) return false;
+  if (vendorFromModelName(modelSlug(l)) === vendor) return true;
+  return /\d/.test(l) && !/(tier|price|pricing|per\b|usd|tokens?|free|paid|cost|batch|cache|input|output|\$|https?:)/i.test(l);
+};
+const cleanName = (label) => firstLine(label).replace(/\(.*?\)|（.*?）|\*|†|‡|\bnew$|\bdeprecated$/gi, '').trim();
+function countFrom(text) {
+  const m = /([0-9][0-9,.]*)\s*(k|m|b|thousand|million)?\b/i.exec(String(text || '').replace(/maximum:?/i, ''));
+  if (!m) return null; let n = Number(m[1].replace(/,/g, '')); const u = (m[2] || '').toLowerCase();
+  n *= u === 'k' || u === 'thousand' ? 1e3 : u === 'm' || u === 'million' ? 1e6 : u === 'b' ? 1e9 : 1;
+  return Number.isFinite(n) && n > 0 ? String(Math.round(n)) : null;
+}
+
+/** Turn vendor pricing tables into records. Layouts: models as rows, models as columns, or one model per heading. */
+export function parseVendorPricingHtml(vendor, html) {
+  const records = new Map();
+  const rec = (label) => {
+    const name = cleanName(label); if (!name) return null;
+    const id = canonicalId(name, vendor);
+    if (!id || !id.startsWith(vendor + '/')) return null;
+    if (!records.has(id)) records.set(id, { raw_id: name, vendor, model_id: id, name, channel: `vendor:${vendor}`, dims: [], aliases: [] });
+    return records.get(id);
+  };
+  const add = (label, d, cells, mod, modality) => {
+    const r = rec(label); if (!r || !d) return;
+    const dim = modality && !/^text$/i.test(modality) ? `${modality.toLowerCase().replace(/[^a-z]+/g, '_')}_${d.dim}` : d.dim;
+    for (const p of cells) r.dims.push({ dim, usd: p.usd, tier: p.tier, mod: { batch: mod.batch, geo: 'global', ttl: d.ttl, svc: mod.svc } });
+  };
+  const meta = (label, rowLabel, value) => {
+    const r = rec(label); if (!r) return;
+    if (/context\s*(length|window)|上下文/i.test(rowLabel)) r.context_window = countFrom(value) || r.context_window;
+    else if (/max(imum)?\s*output|最大输出/i.test(rowLabel)) r.max_output = countFrom(value) || r.max_output;
+    else if (/model\s*version|snapshot/i.test(rowLabel) && value && value.length < 60) r.aliases.push(firstLine(value));
+  };
+  for (const t of extractTables(html)) {
+    if (t.rows.length < 2) continue;
+    let hdrRows = 1;
+    while (hdrRows < Math.min(3, t.rows.length - 1) && t.rows[hdrRows].every((c) => c.head)) hdrRows++;
+    const width = Math.max(...t.rows.map((r) => r.length));
+    const header = Array.from({ length: width }, (_, i) => [...new Set(t.rows.slice(0, hdrRows).map((r) => r[i]?.text || ''))].join(' ').replace(/\n/g, ' ').trim());
+    const body = t.rows.slice(hdrRows);
+    const tableMod = svcFrom(`${t.tab || ''} ${t.headings.slice(-1).join(' ')}`);
+    const colDims = header.map(dimFromLabel);
+    // Layout A: models as rows
+    if (colDims.filter(Boolean).length >= 2) {
+      const modelCol = Math.max(0, header.findIndex((h, i) => !colDims[i] && /^(model|name)\b/i.test(h)));
+      const modalityCol = header.findIndex((h) => /modality/i.test(h));
+      for (const r of body) {
+        if (!modelLabelOk(r[modelCol]?.text, vendor)) continue;
+        const rowCond = r.map((c) => c.text).find((x) => thresholdFrom(x)) || '';
+        const rowThr = rowCond ? thresholdFrom(rowCond) : null;
+        const rowCondText = rowThr ? (rowThr.side === 'lte' ? `up to ${rowThr.threshold} tokens` : `over ${rowThr.threshold} tokens`) : '';
+        const modality = modalityCol >= 0 ? firstLine(r[modalityCol]?.text) : null;
+        r.forEach((c, i) => { if (i !== modelCol && colDims[i] && c !== r[i - 1]) add(r[modelCol].text, colDims[i], parsePriceCell(c.text, `${header[i]} ${rowCondText}`), tableMod, modality); });
+      }
+      continue;
+    }
+    // Layout B: models as columns (row labels may span several leading columns)
+    const before = [...records.values()].reduce((n, x) => n + x.dims.length, 0);
+    const seen = new Set(); const modelCols = [];
+    header.forEach((h, i) => { if (i && modelLabelOk(h, vendor) && !seen.has(h)) { seen.add(h); modelCols.push(i); } });
+    if (modelCols.length) {
+      const first = modelCols[0];
+      for (const r of body) {
+        const rowLabel = [...new Set(r.slice(0, first).map((c) => c.text.replace(/\n/g, ' ')))].join(' ');
+        const d = dimFromLabel(rowLabel);
+        const mod = svcFrom(`${t.tab || ''} ${rowLabel}`);
+        for (const ci of modelCols) {
+          const cell = r[ci]?.text || '';
+          if (d) add(header[ci], d, parsePriceCell(cell, rowLabel), mod, null); else meta(header[ci], rowLabel, cell);
+        }
+      }
+      if ([...records.values()].reduce((n, x) => n + x.dims.length, 0) > before) continue;
+    }
+    // Layout C: one model per heading, feature rows, paid column
+    if (modelLabelOk(t.heading, vendor)) {
+      const paidCol = header.findIndex((h, i) => i > 0 && /paid|standard|price|cost/i.test(h) && !/free/i.test(h));
+      const col = paidCol > 0 ? paidCol : width - 1;
+      for (const r of body) {
+        const d = dimFromLabel(r[0]?.text);
+        if (d && r[col]) {
+          const cellText = r[col].text;
+          const storage = /\$\s*([0-9.]+)\s*\/\s*1,?000,?000\s*tokens?\s*per\s*hour/i.exec(cellText);
+          add(t.heading, d, parsePriceCell(storage ? cellText.slice(0, storage.index) : cellText, r[0].text), tableMod, null);
+          if (storage && d.dim === 'cache_read') add(t.heading, { dim: 'cache_storage_hour', ttl: null }, [{ usd: perMToPerM(storage[1]), tier: null }], tableMod, null);
+        }
+        else if (r[col]) meta(t.heading, r[0]?.text || '', r[col].text);
+      }
+    }
+  }
+  for (const r of records.values()) {
+    for (const a of r.dims) {
+      if (a.tier) continue;
+      const above = r.dims.find((b) => b.dim === a.dim && b.tier?.gt && b.mod.batch === a.mod.batch && b.mod.ttl === a.mod.ttl && b.mod.svc === a.mod.svc);
+      if (above) a.tier = { basis: 'prompt_tokens', gt: null, lte: above.tier.gt };
+    }
+    const seenK = new Set();
+    r.dims = r.dims.filter((a) => { const k = stableStringify([a.dim, a.tier, a.mod, a.usd]); if (seenK.has(k)) return false; seenK.add(k); return true; });
+    if (r.dims.some((a) => a.dim === 'cache_read') && !r.dims.some((a) => a.dim === 'cache_write')) r.write_premium = false;
+    r.aliases = [...new Set(r.aliases)];
+  }
+  const text = textOf(html).replace(/\n/g, ' ');
+  const geo = [...text.matchAll(/inference_geo:?\s*["“]?(\w+)["”]?\s*applies a\s*([0-9.]+)\s*x/gi)].map((g) => ({ geo: g[1].toLowerCase(), mult: g[2], excerpt: text.slice(Math.max(0, g.index - 120), g.index + 160) }));
+  return { records: [...records.values()].filter((r) => r.dims.length), vendor_multipliers: geo };
+}
+
+/** Minimum cacheable prompt length, from tables or from "N tokens for Model A, Model B and Model C" lists. */
+export function parseMinCacheableHtml(vendor, html) {
+  const out = new Map();
+  const put = (label, value) => { const id = canonicalId(cleanName(label.replace(/^and\s+/i, '')), vendor); if (id?.startsWith(vendor + '/') && !out.has(id)) out.set(id, { model_id: id, value }); };
+  for (const t of extractTables(html)) {
+    const header = (t.rows[0] || []).map((c) => c.text).join(' ');
+    if (!/minimum/i.test(`${header} ${t.heading} ${t.context.slice(-300)}`) || !/cach/i.test(`${header} ${t.heading} ${t.context.slice(-600)}`)) continue;
+    for (const r of t.rows.slice(1)) {
+      const tokens = /([0-9][0-9,]{1,9})\s*tokens?/i.exec(r.map((c) => c.text).slice(1).join(' '));
+      if (tokens) for (const label of firstLine(r[0].text).split(/,|\band\b/)) put(label.trim(), tokens[1].replace(/,/g, ''));
+    }
+  }
+  const text = decode(html.replace(/<(script|style|svg|noscript|template)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<br\s*\/?>|<\/(li|p|div|h\d|tr)>/gi, '\n').replace(TAG, '')).replace(/[ \t]+/g, ' ');
+  for (const sec of text.split(/minimum cacheable/i).slice(1, 4)) {
+    for (const line of sec.slice(0, 3000).split('\n')) {
+      const m = /^\s*([0-9][0-9,]*)\s*tokens?\s+for\s+(.+)$/i.exec(line);
+      if (m) for (const label of m[2].split(/,\s*|\s+and\s+/)) put(label.trim(), m[1].replace(/,/g, ''));
+    }
+  }
+  return [...out.values()];
+}
+
+// ---------- fetch with snapshot hashing ----------
+async function fetchText(fetchImpl, url, headers = {}, timeoutMs = 30000) {
+  const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const r = await fetchImpl(url, { headers: { 'user-agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 EtukiLedgerCollector/1 (+https://www.etuki.com/methodology)', accept: 'text/html,application/json;q=0.9,*/*;q=0.8', 'accept-language': 'en-US,en;q=0.9', ...headers }, signal: ctl.signal, redirect: 'follow' });
+    const text = await r.text();
+    return { ok: r.ok, status: r.status, text, url: r.url || url };
+  } finally { clearTimeout(timer); }
+}
+
+export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = () => new Date().toISOString() } = {}) {
+  const retrieved_at = now();
+  const base = { source: spec.id, kind: spec.kind, url: spec.url, retrieved_at, ok: false, records: [] };
+  try {
+    if (spec.env && !env[spec.env]) return { ...base, error: 'NOT_CONFIGURED' };
+    let headers = {}, url = spec.url;
+    if (spec.auth === 'bearer') headers.authorization = `Bearer ${env[spec.env]}`;
+    if (spec.auth === 'anthropic') { headers['x-api-key'] = env[spec.env]; headers['anthropic-version'] = '2023-06-01'; }
+    if (spec.auth === 'query') url += (url.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(env[spec.env]);
+    if (spec.id === 'artificialanalysis') headers['x-api-key'] = env[spec.env];
+    let res = await fetchText(fetchImpl, url, headers);
+    if (!res.ok) return { ...base, error: `HTTP_${res.status}` };
+    let records = [], extra = {};
+    if (spec.kind === 'vendor_page') {
+      const parse = (html) => (spec.page === 'min_cacheable' ? { records: [], min: parseMinCacheableHtml(spec.vendor, html) } : parseVendorPricingHtml(spec.vendor, html));
+      const asHtml = (text, url) => (/\.md(\.txt)?(\?|$)/.test(url) || /^\s*(---|#|>)/.test(text.slice(0, 200)) || /\{%\s*table/.test(text) ? markdownToHtml(text) : text);
+      let parsed = parse(asHtml(res.text, res.url || url));
+      const empty = (p) => !(p.records?.length || p.min?.length);
+      if (empty(parsed) && !/\.md(\?|$)/.test(url)) {
+        // Docs platforms (Mintlify, Fern, Docusaurus plugins, …) publish each page as Markdown at <url>.md.
+        const mdUrl = url.split('#')[0].replace(/\?.*$/, '').replace(/\/$/, '') + '.md';
+        const md = await fetchText(fetchImpl, mdUrl, headers).catch(() => null);
+        if (md?.ok && md.text.length > 200) { const p2 = parse(markdownToHtml(md.text)); if (!empty(p2)) { parsed = p2; res = { ...md, text: md.text }; extra.markdown_fallback = mdUrl; } }
+      }
+      records = parsed.records || []; extra.min_cacheable = parsed.min || []; extra.vendor_multipliers = parsed.vendor_multipliers || [];
+      if (empty(parsed)) extra.diagnostic = { bytes: res.text.length, title: (/<title[^>]*>([^<]{0,120})/i.exec(res.text) || [])[1] || null, tables: (res.text.match(/<table/gi) || []).length };
+    } else {
+      const json = JSON.parse(res.text);
+      records = spec.id === 'openrouter' ? parseOpenRouter(json) : spec.id === 'litellm' ? parseLiteLLM(json) : spec.id === 'models.dev' ? parseModelsDev(json)
+        : spec.id === 'helicone' ? parseHelicone(json) : spec.id === 'artificialanalysis' ? parseArtificialAnalysis(json) : spec.kind === 'vendor_api' ? parseVendorModelList(spec.vendor, json) : [];
+    }
+    const sha256 = await sha256Hex(res.text);
+    const extract_sha256 = await sha256Hex(stableStringify({ records: records.map((r) => [r.model_id, r.channel, r.dims]), extra }));
+    const ok = records.length > 0 || (extra.min_cacheable?.length > 0);
+    return { ...base, ok, error: ok ? null : `NO_RECORDS_EXTRACTED${extra.diagnostic ? ` (${extra.diagnostic.bytes} bytes, ${extra.diagnostic.tables} tables, title: ${extra.diagnostic.title})` : ''}`, final_url: res.url, bytes: res.text.length, sha256, extract_sha256, records, ...extra };
+  } catch (e) {
+    return { ...base, error: String(e?.name === 'AbortError' ? 'TIMEOUT' : e?.message || e).slice(0, 200) };
+  }
+}
+
+export function allSourceSpecs() {
+  return [
+    ...VENDOR_PAGES.map((p) => ({ id: `vendor:${p.vendor}:${p.kind}:${new URL(p.url).host}`, kind: 'vendor_page', vendor: p.vendor, page: p.kind, url: p.url })),
+    ...VENDOR_MODEL_APIS.map((a) => ({ id: `vendor-api:${a.vendor}`, kind: 'vendor_api', vendor: a.vendor, url: a.url, auth: a.auth, env: a.env })),
+    ...AUX_SOURCES,
+  ];
+}
