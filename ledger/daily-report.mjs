@@ -1,6 +1,6 @@
 // Daily leak report: one message a team reads every morning. Pure: takes the audit result (and an optional previous
 // state for trends and "saved this month") and returns the message for Slack, Feishu, DingTalk, Discord, Teams or JSON.
-const fmtUsd = (v) => { const x = Number(v || 0); return x >= 100 ? `$${x.toLocaleString('en-US', { maximumFractionDigits: 0 })}` : `$${x.toFixed(2)}`; };
+const fmtUsd = (v) => `$${Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const pct = (a, b) => (Number(b) > 0 ? Math.round((Number(a) / Number(b)) * 1000) / 10 : 0);
 
 export const FIX = {
