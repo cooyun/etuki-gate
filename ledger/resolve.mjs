@@ -131,6 +131,11 @@ export function resolveModel(query, index, { limit = 5 } = {}) {
   return { match: clear ? top.e : null, confidence: top ? Number(top.s.toFixed(3)) : 0, candidates: scored.map((x) => ({ ...x.e, score: Number(x.s.toFixed(3)) })) };
 }
 
+// Inference hosts and gateways that publish other vendors' models under their own namespace (e.g. "venice/openai-gpt-63").
+// They never get a vendor:<name> channel, even when the model id starts with their name.
+export const RESELLER_NAMESPACES = new Set(['venice', 'digitalocean', 'nano-gpt', 'aihubmix', 'aimlapi', 'bothub', 'chutes', 'coralbricks', 'deepinfra', 'together', 'together-ai',
+  'fireworks', 'fireworks-ai', 'groq', 'cerebras', 'novita', 'hyperbolic', 'lambda', 'nebius', 'sambanova', 'baseten', 'replicate', 'cloudflare', 'vercel', 'perplexity',
+  'github', 'gitlab', 'databricks', 'snowflake', 'abacus', 'poe', 'requesty', 'kilo', 'cline-pass', 'claudinio', 'ambient', 'aki-io', 'amd-tokenlab', 'bee', 'boundless']);
 /** Classify a channel label so reseller and dataset sources are never shown as "direct". */
 export function classifyChannel(provider, vendor) {
   const p = canonicalVendor(provider) || String(provider || '').toLowerCase();
@@ -139,6 +144,7 @@ export function classifyChannel(provider, vendor) {
   if (/azure/.test(raw)) return 'cloud:azure';
   if (/vertex/.test(raw)) return 'cloud:gcp-vertex';
   if (/openrouter/.test(raw)) return 'router:openrouter';
+  if (RESELLER_NAMESPACES.has(p) || RESELLER_NAMESPACES.has(raw)) return `host:${raw.replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '') || p}`;
   if (p && vendor && p === vendor) return `vendor:${vendor}`;
   if (/^(gemini|google-ai-studio|google)$/.test(raw) && vendor === 'google') return 'vendor:google';
   return `host:${raw.replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '') || 'unknown'}`;

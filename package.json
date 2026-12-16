@@ -1,7 +1,7 @@
 {
   "name": "etuki-finops-mcp",
   "version": "1.0.3",
-  "description": "Model Context Protocol (MCP) Server for LLM API Pricing (563+ models), 0.1x Prompt Cache Pinning, and SHA-256 AI Bill Auditing.",
+  "description": "MCP server on a signed, vendor-sourced LLM price ledger (5,000+ models): exact bill reconciliation, prompt-cache audit, long-context tiers, cost routing. Runs locally.",
   "type": "module",
   "main": "index.mjs",
   "bin": {

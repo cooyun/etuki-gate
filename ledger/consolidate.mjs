@@ -92,6 +92,14 @@ export function cleanName(name, vendor) {
   return n;
 }
 
+// "Unknown is null, never $0": a zero rate counts only when the vendor's own page/API publishes it or the model id is an
+// explicit free variant (":free", "-free"). Secondary datasets often write 0 for "not listed".
+export const FREE_ID = /(?::|-)free$/i;
+export function zeroPolicy(r, kind) {
+  const trusted = kind === 'vendor_page' || kind === 'vendor_api' || FREE_ID.test(String(r.model_id || ''));
+  return (r.dims || []).filter((d) => trusted || !(d.usd !== null && /^0(\.0+)?$/.test(String(d.usd))));
+}
+
 export function consolidate(observations, previous = {}, now = new Date().toISOString()) {
   const health = observations.map((o) => ({ source: o.source, kind: o.kind, url: o.final_url || o.url, ok: !!o.ok, error: o.error || null,
     records: o.records?.length || 0, retrieved_at: o.retrieved_at, sha256: o.sha256 || null, extract_sha256: o.extract_sha256 || null, rendered: !!o.rendered }));
@@ -99,7 +107,9 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
   const records = [];
   for (const o of observations) if (o.ok) for (const r of o.records || []) {
     if (!r.model_id) continue;
-    records.push({ ...r, source: o.source, kind: o.kind, url: o.final_url || o.url, at: o.retrieved_at, sha: o.sha256 });
+    const dims = zeroPolicy(r, o.kind);
+    if (!dims.length && (r.dims || []).length) continue;
+    records.push({ ...r, dims, source: o.source, kind: o.kind, url: o.final_url || o.url, at: o.retrieved_at, sha: o.sha256 });
   }
   splitDatedVariants(records);
   const minCache = new Map(); const vendorMult = new Map();
