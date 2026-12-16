@@ -1,0 +1,30 @@
+# Copy to .github/workflows/etuki-daily.yml in your own repository.
+# Every morning: pull yesterday's usage from your provider's own reporting API, audit it on the runner,
+# post the leak report to your chat. Usage never leaves your runner; only model names are looked up on etuki.com.
+# Secrets (Settings → Secrets → Actions): ANTHROPIC_ADMIN_KEY and/or OPENAI_ADMIN_KEY, ETUKI_WEBHOOK.
+name: Etuki daily AI spend report
+on:
+  schedule:
+    - cron: '0 1 * * *'   # 01:00 UTC
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: '22' }
+      - uses: actions/cache@v4
+        with: { path: ~/.etuki, key: etuki-monitor-${{ github.run_id }}, restore-keys: etuki-monitor- }
+      - name: Pull usage, audit locally, post report
+        env:
+          ANTHROPIC_ADMIN_KEY: ${{ secrets.ANTHROPIC_ADMIN_KEY }}
+          OPENAI_ADMIN_KEY: ${{ secrets.OPENAI_ADMIN_KEY }}
+          ETUKI_WEBHOOK: ${{ secrets.ETUKI_WEBHOOK }}
+        run: |
+          SRC=""
+          [ -n "$ANTHROPIC_ADMIN_KEY" ] && SRC="anthropic"
+          [ -n "$OPENAI_ADMIN_KEY" ] && SRC="${SRC:+$SRC,}openai"
+          npx -y -p etuki-finops-mcp etuki-monitor --source "$SRC" --days 1 --format slack --max-key-hour-usd 50 --min-cache-hit-pct 40

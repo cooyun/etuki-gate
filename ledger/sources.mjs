@@ -10,9 +10,11 @@ export const VENDOR_PAGES = [
   { vendor: 'openai', kind: 'pricing', url: 'https://developers.openai.com/api/docs/pricing?lang=en' },
   { vendor: 'google', kind: 'pricing', url: 'https://aistudio.google.com/docs/pricing.md' },
   { vendor: 'deepseek', kind: 'pricing', url: 'https://api-docs.deepseek.com/quick_start/pricing' },
-  { vendor: 'mistral', kind: 'pricing', url: 'https://mistral.ai/pricing' },
+  // Mistral's pricing page is rendered client-side; its docs publish one Markdown page per model with a USD price table.
+  { vendor: 'mistral', kind: 'pricing', url: 'https://docs.mistral.ai/llms/models/llms.txt', crawl: 'llms_index' },
   { vendor: 'xai', kind: 'pricing', url: 'https://docs.x.ai/docs/models.md' },
-  { vendor: 'moonshot', kind: 'pricing', url: 'https://platform.moonshot.ai/docs/pricing/chat' },
+  // Kimi's pricing page is rendered client-side; its llms.txt lists each model with Input / Output / Cache Write / Cache Hit per MTok.
+  { vendor: 'moonshot', kind: 'pricing', url: 'https://platform.moonshot.ai/llms.txt', format: 'card_list' },
   { vendor: 'zhipu', kind: 'pricing', url: 'https://docs.z.ai/guides/overview/pricing' },
   { vendor: 'cohere', kind: 'pricing', url: 'https://cohere.com/pricing' },
 ];
@@ -501,6 +503,55 @@ async function fetchText(fetchImpl, url, headers = {}, timeoutMs = 30000) {
   } finally { clearTimeout(timer); }
 }
 
+// ---------- vendor docs published as Markdown ----------
+const money = (s) => { const m = /\$\s*([0-9]+(?:\.[0-9]+)?)/.exec(String(s || '')); return m ? perMToPerM(m[1]) : null; };
+const pdim = (label) => {
+  const l = String(label || '').toLowerCase();
+  if (/cache[d]?\s*(input|hit|read)|cached input|cache hit/.test(l)) return { dim: 'cache_read' };
+  if (/cache\s*(write|creation|storage)/.test(l)) return { dim: 'cache_write' };
+  if (/^\s*input|prompt/.test(l)) return { dim: 'input' };
+  if (/^\s*output|completion/.test(l)) return { dim: 'output' };
+  return null;
+};
+const mdRec = (vendor, name, ids) => {
+  const primary = ids[0] || name; const id = canonicalId(primary, vendor);
+  if (!id || !id.startsWith(vendor + '/')) return null;
+  return { raw_id: primary, vendor, model_id: id, name, channel: `vendor:${vendor}`, dims: [], aliases: ids.slice(1, 8) };
+};
+/** Per-model Markdown pages: "# Name", "**API model IDs:** `a`, `b`", "**Context window:** 1M", "## Pricing" table with USD per M tokens. */
+export function parseMarkdownModelPages(vendor, pages) {
+  const out = [];
+  for (const t of pages) {
+    const name = (/^#\s+(.+)$/m.exec(t) || [])[1]?.trim(); if (!name) continue;
+    const ids = [...((/API model IDs:\*\*\s*([^\n]+)/i.exec(t) || [])[1] || '').matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+    const r = mdRec(vendor, name, ids); if (!r) continue;
+    const ctx = (/Context window:\*\*\s*([0-9.]+)\s*([KMB])?/i.exec(t)); if (ctx) r.context_window = String(Math.round(Number(ctx[1]) * ({ K: 1e3, M: 1e6, B: 1e9 }[String(ctx[2] || '').toUpperCase()] || 1)));
+    const rel = (/Released:\*\*\s*(\d{4}-\d{2}-\d{2})/.exec(t)); if (rel) r.release_date = rel[1];
+    const sec = t.split(/^##\s+Pricing\s*$/m)[1]; if (!sec) continue;
+    for (const line of sec.split(/^##\s/m)[0].split('\n')) {
+      const cells = line.split('|').map((c) => c.trim()).filter(Boolean); if (cells.length < 3) continue;
+      const unit = cells[cells.length - 1].toLowerCase(); if (!/m\s*tokens?|mtok|1m/.test(unit)) continue;
+      const d = pdim(cells[0]); const usd = money(cells[1]); if (!d || usd === null) continue;
+      r.dims.push({ dim: d.dim, usd, tier: null, mod: { batch: false, geo: 'global', ttl: null, svc: 'standard' } });
+    }
+    if (r.dims.length) out.push(r);
+  }
+  return out;
+}
+/** Card lists: a model heading followed by "- Input$2.00 / MTok", "- Cache Hit$0.20 / MTok"… */
+export function parseCardList(vendor, text) {
+  const out = []; let cur = null;
+  for (const raw of String(text || '').split('\n')) {
+    const line = raw.trim(); if (!line) continue;
+    const price = /^[-*]\s*([A-Za-z ]+?)\s*\$\s*([0-9.]+)\s*\/\s*(MTok|M tokens|1M)/i.exec(line);
+    if (price && cur) { const d = pdim(price[1]); const usd = perMToPerM(price[2]); if (d && usd !== null) cur.dims.push({ dim: d.dim, usd, tier: null, mod: { batch: false, geo: 'global', ttl: d.dim === 'cache_write' ? '5m' : null, svc: 'standard' } }); continue; }
+    if (/^[-*#]/.test(line) || line.length > 60 || /\$/.test(line)) continue;
+    if (/^[A-Z][A-Za-z0-9.\- ]{1,40}$/.test(line)) { if (cur?.dims.length) out.push(cur); cur = mdRec(vendor, line, [line]); }
+  }
+  if (cur?.dims.length) out.push(cur);
+  return out;
+}
+
 export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = () => new Date().toISOString() } = {}) {
   const retrieved_at = now();
   const base = { source: spec.id, kind: spec.kind, url: spec.url, retrieved_at, ok: false, records: [] };
@@ -514,6 +565,27 @@ export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = (
     let res = await fetchText(fetchImpl, url, headers);
     if (!res.ok) return { ...base, error: `HTTP_${res.status}` };
     let records = [], extra = {};
+    if (spec.kind === 'vendor_page' && spec.crawl === 'llms_index') {
+      // Index of per-model Markdown pages; each page carries its own price table. Fetched sequentially, capped.
+      const links = [...new Set([...res.text.matchAll(/\]\((\/llms\/models\/[a-z0-9.-]+\/llms\.txt)\)/g)].map((m) => m[1]))].slice(0, 120);
+      const origin = new URL(url).origin; const pages = [];
+      for (const l of links) { const p = await fetchText(fetchImpl, origin + l, headers, 15000).catch(() => null); if (p?.ok) pages.push(p.text); }
+      const all = pages.join('\n\n');
+      records = parseMarkdownModelPages(spec.vendor, pages);
+      res = { ...res, text: all || res.text };
+      extra.pages_fetched = pages.length;
+      const sha256 = await sha256Hex(res.text);
+      const extract_sha256 = await sha256Hex(stableStringify({ records: records.map((r) => [r.model_id, r.channel, r.dims]) }));
+      const ok = records.length > 0;
+      return { ...base, ok, error: ok ? null : `NO_RECORDS_EXTRACTED (${pages.length} model pages)`, final_url: url, bytes: res.text.length, sha256, extract_sha256, records, ...extra };
+    }
+    if (spec.kind === 'vendor_page' && spec.format === 'card_list') {
+      records = parseCardList(spec.vendor, res.text);
+      const sha256 = await sha256Hex(res.text);
+      const extract_sha256 = await sha256Hex(stableStringify({ records: records.map((r) => [r.model_id, r.channel, r.dims]) }));
+      const ok = records.length > 0;
+      return { ...base, ok, error: ok ? null : `NO_RECORDS_EXTRACTED (${res.text.length} bytes, card list)`, final_url: res.url || url, bytes: res.text.length, sha256, extract_sha256, records };
+    }
     if (spec.kind === 'vendor_page') {
       const parse = (html) => (spec.page === 'min_cacheable' ? { records: [], min: parseMinCacheableHtml(spec.vendor, html) } : parseVendorPricingHtml(spec.vendor, html));
       const asHtml = (text, url) => (/\.md(\.txt)?(\?|$)/.test(url) || /^\s*(---|#|>)/.test(text.slice(0, 200)) || /\{%\s*table/.test(text) ? markdownToHtml(text) : text);
@@ -543,7 +615,7 @@ export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = (
 
 export function allSourceSpecs() {
   return [
-    ...VENDOR_PAGES.map((p) => ({ id: `vendor:${p.vendor}:${p.kind}:${new URL(p.url).host}`, kind: 'vendor_page', vendor: p.vendor, page: p.kind, url: p.url })),
+    ...VENDOR_PAGES.map((p) => ({ id: `vendor:${p.vendor}:${p.kind}:${new URL(p.url).host}`, kind: 'vendor_page', vendor: p.vendor, page: p.kind, url: p.url, crawl: p.crawl, format: p.format })),
     ...VENDOR_MODEL_APIS.map((a) => ({ id: `vendor-api:${a.vendor}`, kind: 'vendor_api', vendor: a.vendor, url: a.url, auth: a.auth, env: a.env })),
     ...AUX_SOURCES,
   ];

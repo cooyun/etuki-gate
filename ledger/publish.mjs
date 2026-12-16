@@ -1,5 +1,5 @@
 // Build the document set the edge serves. Everything is derived from the consolidated ledger.
-import { indexEntry, radar as buildRadar, facts as buildFacts } from './consolidate.mjs';
+import { indexEntry, radar as buildRadar, facts as buildFacts, qualityGate } from './consolidate.mjs';
 import { buildBrief } from './brief.mjs';
 import { leafHash, merkleRoot, signManifest } from './sign.mjs';
 import { sha256Hex } from './sources.mjs';
@@ -49,6 +49,7 @@ export async function buildDocs(consolidated, { prevChanges = [], now = new Date
   const radar = buildRadar(models, now, 45);
   const allChanges = [...changes, ...prevChanges].slice(0, CHANGES_KEEP);
   const facts = buildFacts(models, health, { now, tools: TOOL_NAMES, dualNode });
+  facts.quality = qualityGate(models).metrics; // published so anyone can check the gate the run passed
   const date = now.slice(0, 10);
   const brief = buildBrief({ models, index, changes: allChanges, radar, date, now });
   const dates = [date, ...briefHistory.filter((d) => d !== date)].slice(0, 400);

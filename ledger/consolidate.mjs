@@ -100,6 +100,36 @@ export function zeroPolicy(r, kind) {
   return (r.dims || []).filter((d) => trusted || !(d.usd !== null && /^0(\.0+)?$/.test(String(d.usd))));
 }
 
+/**
+ * Data-quality gate run before every publication. Returns { ok, metrics, problems }.
+ *  - silent zeros: current atoms priced 0 on a non-free model from anything but the vendor itself
+ *  - mislabelled vendor channels: vendor:<v> on a model whose vendor is not <v>, or resting only on secondary evidence
+ *  - evidence: current atoms without a source URL or retrieval time
+ */
+export function qualityGate(models, { maxZeroPct = 0.5, maxMislabelPct = 1, maxNoEvidencePct = 0.5 } = {}) {
+  let atoms = 0, zeros = 0, noEv = 0, vendorCh = 0, mislabel = 0; const samples = { zeros: [], mislabel: [], no_evidence: [] };
+  for (const d of Object.values(models)) for (const [ch, c] of Object.entries(d.channels || {})) {
+    if (ch.startsWith('vendor:')) {
+      vendorCh++;
+      const wrongVendor = ch !== `vendor:${d.vendor}`;
+      const onlySecondary = (c.atoms || []).filter((a) => a.to == null).every((a) => (a.ev || []).every((e) => !/^vendor/.test(String(e.src || ''))));
+      if (wrongVendor || (onlySecondary && c.status !== 'SECONDARY_SINGLE' && c.status !== 'CORROBORATED_SECONDARY')) { mislabel++; if (samples.mislabel.length < 5) samples.mislabel.push(`${d.id} ${ch}`); }
+    }
+    for (const a of c.atoms || []) {
+      if (a.to != null) continue; atoms++;
+      if (/^0(\.0+)?$/.test(String(a.usd)) && !FREE_ID.test(d.id) && !(a.ev || []).some((e) => /^vendor/.test(String(e.src || '')))) { zeros++; if (samples.zeros.length < 5) samples.zeros.push(`${d.id} ${ch} ${a.dim}`); }
+      if (!(a.ev || []).some((e) => e.url && e.at)) { noEv++; if (samples.no_evidence.length < 5) samples.no_evidence.push(`${d.id} ${ch} ${a.dim}`); }
+    }
+  }
+  const pct = (n, of) => (of ? Number(((n / of) * 100).toFixed(3)) : 0);
+  const metrics = { atoms, silent_zero_pct: pct(zeros, atoms), vendor_channels: vendorCh, mislabelled_vendor_pct: pct(mislabel, vendorCh), no_evidence_pct: pct(noEv, atoms) };
+  const problems = [];
+  if (metrics.silent_zero_pct > maxZeroPct) problems.push(`silent $0 on ${metrics.silent_zero_pct}% of prices (max ${maxZeroPct}%)`);
+  if (metrics.mislabelled_vendor_pct > maxMislabelPct) problems.push(`${metrics.mislabelled_vendor_pct}% of vendor channels mislabelled (max ${maxMislabelPct}%)`);
+  if (metrics.no_evidence_pct > maxNoEvidencePct) problems.push(`${metrics.no_evidence_pct}% of prices without source evidence (max ${maxNoEvidencePct}%)`);
+  return { ok: !problems.length, metrics, problems, samples };
+}
+
 export function consolidate(observations, previous = {}, now = new Date().toISOString()) {
   const health = observations.map((o) => ({ source: o.source, kind: o.kind, url: o.final_url || o.url, ok: !!o.ok, error: o.error || null,
     records: o.records?.length || 0, retrieved_at: o.retrieved_at, sha256: o.sha256 || null, extract_sha256: o.extract_sha256 || null, rendered: !!o.rendered }));

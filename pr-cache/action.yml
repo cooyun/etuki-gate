@@ -1,0 +1,28 @@
+name: 'Etuki prompt-cache check'
+description: 'Price the prompt-cache impact of a pull request (base vs head) on the vendor rate card and comment it on the PR.'
+author: 'Etuki'
+branding: { icon: 'dollar-sign', color: 'green' }
+inputs:
+  globs: { description: 'Comma-separated globs of prompt / system / tool-definition files', required: true }
+  model: { description: 'Model the prompts run on (any id format)', required: false, default: 'anthropic/claude-sonnet-5-5' }
+  monthly-requests: { description: 'Requests per month that send this prefix', required: false, default: '100000' }
+  fail-over-usd: { description: 'Fail the check when the monthly cost increase exceeds this', required: false, default: '500' }
+  github-token: { description: 'Token used to comment on the PR', required: false, default: '${{ github.token }}' }
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/setup-node@v4
+      with: { node-version: '22' }
+    - name: Price base vs head
+      shell: bash
+      env:
+        INPUT_GLOBS: ${{ inputs.globs }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_REQUESTS: ${{ inputs.monthly-requests }}
+        INPUT_FAIL: ${{ inputs.fail-over-usd }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: node "$GITHUB_ACTION_PATH/pr-cache.mjs"

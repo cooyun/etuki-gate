@@ -1,0 +1,22 @@
+# Copy to .github/workflows/etuki-pr-cache.yml. Comments on every PR that changes prompts or tool definitions
+# with the prompt-cache impact in dollars, and fails the check above a threshold. Runs entirely on the runner.
+# Configure with repository variables: ETUKI_PROMPT_GLOBS, ETUKI_MODEL, ETUKI_MONTHLY_REQUESTS, ETUKI_FAIL_OVER_USD.
+name: Etuki prompt-cache check
+on:
+  pull_request:
+    paths: ['**/*prompt*', '**/*system*', '**/*tools*.json', '**/prompts/**', '**/*.prompt.*']
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  cache:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: cooyun/etuki-gate/pr-cache@main
+        with:
+          globs: ${{ vars.ETUKI_PROMPT_GLOBS || '**/prompts/**,**/*system*.md,**/*tools*.json' }}
+          model: ${{ vars.ETUKI_MODEL || 'anthropic/claude-sonnet-5-5' }}
+          monthly-requests: ${{ vars.ETUKI_MONTHLY_REQUESTS || '100000' }}
+          fail-over-usd: ${{ vars.ETUKI_FAIL_OVER_USD || '500' }}
