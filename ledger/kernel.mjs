@@ -109,7 +109,8 @@ export function selectChannel(doc, channel) {
 
 function candidates(atoms, dim, want, atMs) {
   // A promotional rate with a published end date stops pricing after it (the post-promo rate is then unknown, never the promo).
-  return atoms.filter((a) => a.dim === dim && activeAt(a, atMs) && !(a.valid_until && atMs >= isoMs(a.valid_until)) && !['CONFLICT', 'REJECTED', 'NEEDS_REVIEW'].includes(a.status)).filter((a) => {
+  // A rate announced for a later date (starts_at, e.g. the post-promotion rate) applies only from that date.
+  return atoms.filter((a) => a.dim === dim && activeAt(a, atMs) && !(a.valid_until && atMs >= isoMs(a.valid_until)) && !(a.starts_at && atMs < isoMs(a.starts_at)) && !['CONFLICT', 'REJECTED', 'NEEDS_REVIEW'].includes(a.status)).filter((a) => {
     const m = modOf(a);
     return m.batch === want.batch && m.svc === want.svc && (want.ttl === undefined || m.ttl === want.ttl);
   });
@@ -147,6 +148,14 @@ function rateFor(ch, dim, want, basis, atMs) {
   return { status: 'OK', atom: hit, rate, mult, notes: [geoNote, batchNote, histNote, promoNote, hit.derived || null].filter(Boolean) };
 }
 
+/** True when the timestamp falls in the vendor's peak windows (UTC, listed weekdays). */
+export function inPeakHours(s, ms) {
+  const d = new Date(ms), day = d.getUTCDay(), mins = d.getUTCHours() * 60 + d.getUTCMinutes();
+  if (Array.isArray(s?.days) && !s.days.includes(day)) return false;
+  const toMin = (t) => { const [h, m] = String(t).split(':').map(Number); return h * 60 + (m || 0); };
+  return (s?.windows || []).some(([a, b]) => mins >= toMin(a) && mins < toMin(b));
+}
+
 function smallestTierThreshold(doc, ch) {
   const ev = [...(doc.tier_evidence || []), ...((ch.atoms || []).filter(hasTier).map((a) => ({ threshold: a.tier.gt ?? a.tier.lte })))];
   const vals = ev.map((e) => toCount(e.threshold)).filter((v) => v !== null && v > 0n);
@@ -174,6 +183,17 @@ export function priceUsage(doc, usageRaw, opts = {}) {
   const atMs = opts.at ? isoMs(opts.at) : (opts.now ?? Date.now());
   if (atMs === null) return { ok: false, channel, lines: [], expected30: null, issues: [...issues, 'INVALID_AT'] };
   const want = { batch: !!opts.batch, geo: opts.geo || 'global', svc: opts.svc || 'standard', fallback: !!opts.at_fallback };
+  // Peak / off-peak pricing (vendor schedule on the channel): with a request timestamp the off-peak rate applies outside
+  // peak hours; without one (planning) the peak rate is used and reported as an assumption.
+  let timeOfDay = null;
+  if (!opts.svc && !opts.batch && ch.peak_schedule && (ch.atoms || []).some((a) => a.to == null && a.mod?.svc === 'off_peak')) {
+    if (opts.at) {
+      const peak = inPeakHours(ch.peak_schedule, atMs);
+      if (!peak) want.svc = 'off_peak';
+      timeOfDay = { applied: peak ? 'peak' : 'off_peak', schedule: ch.peak_schedule,
+        ...(ch.peak_schedule.holidays_excluded ? { note: 'Public holidays are off-peak at the vendor; holidays are not modelled here.' } : {}) };
+    } else timeOfDay = { applied: 'peak', assumed: true, schedule: ch.peak_schedule };
+  }
   const basis = promptTotal(u);
   const lines = [];
   let total = 0n, unknown = false, tierUnverified = false;
@@ -211,7 +231,8 @@ export function priceUsage(doc, usageRaw, opts = {}) {
   const stale = !opts.at && (newest === null || (opts.now ?? Date.now()) - newest > staleH * 3600e3);
   if (stale) issues.push('STALE_EVIDENCE');
   return { ok: !unknown, channel, channel_status: ch.status, lines, expected30: unknown ? null : total, known_subtotal30: total,
-    basis_prompt_tokens: basis.toString(), tier_unverified: tierUnverified, stale, evidence_newest_at: newest ? new Date(newest).toISOString() : null, issues };
+    basis_prompt_tokens: basis.toString(), tier_unverified: tierUnverified, stale, evidence_newest_at: newest ? new Date(newest).toISOString() : null, issues,
+    ...(timeOfDay ? { time_of_day: timeOfDay } : {}) };
 }
 
 // ---------- reconciliation ----------
@@ -328,6 +349,8 @@ export function reconcile(doc, usageRaw, billed, opts = {}) {
   if (singleGated) verdict = 'UNVERIFIED_RATE';
   const out = {
     verdict, model: doc?.id ?? null, channel: priced.channel, channel_status: priced.channel_status ?? null,
+    ...(priced.time_of_day ? { time_of_day: priced.time_of_day } : {}),
+    ...(doc?.billed_as ? { billed_as: doc.billed_as } : {}), ...(doc?.vendor_unlisted ? { model_warning: 'NOT_LISTED_BY_VENDOR' } : {}),
     priced_at: opts.at || null, usage_convention: u.convention,
     normalized_usage: Object.fromEntries(['input', 'cache_read', 'cache_write_5m', 'cache_write_1h', 'cache_write', 'output', 'storage_token_hours'].map((k) => [k, u[k] === null ? null : String(u[k])])),
     basis_prompt_tokens: priced.basis_prompt_tokens ?? null,

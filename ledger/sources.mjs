@@ -248,8 +248,8 @@ export function markdownToHtml(md) {
     const l = lines[i];
     const h = /^\s*(#{1,4})\s+(.*)$/.exec(l);
     if (h) { out.push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`); continue; }
-    const tab = /\{%\s*tab\s+title="([^"]+)"/.exec(l);
-    if (tab) { out.push(`<div data-value="${esc(tab[1].toLowerCase().replace(/\s+/g, '-'))}">`); continue; }
+    const tab = /\{%\s*tab\b[^%]*?\b(?:title|label|name)=["']([^"']+)["']/.exec(l);
+    if (tab) { out.push(`<div data-value="${esc(tab[1].toLowerCase().replace(/[^a-z]+/g, '-').replace(/^-+|-+$/g, ''))}">`); continue; }
     if (/\{%\s*\/tab\s*%\}/.test(l)) { out.push('</div>'); continue; }
     if (/\{%\s*table\b[^%]*%\}/.test(l)) {
       const rows = []; let row = [], cell = null;
@@ -282,9 +282,11 @@ export function extractTables(html) {
     const heads = [...far.matchAll(/<h([1-4])\b[^>]*>([\s\S]*?)<\/h\1>/gi)].map((h) => cleanHeading(h[2])).filter(Boolean);
     // Tab/pane of this table: the nearest service-tier marker before it (data-value="batch", props {"tier":[0,"batch"]}, …).
     let tab = null, at = -1;
-    for (const mm of far.matchAll(/(?:data-value|data-state|data-tab|aria-label|value)="([A-Za-z-]{3,12})"|(?:"|&quot;)tier(?:"|&quot;):\[0,(?:"|&quot;)([A-Za-z-]{3,12})(?:"|&quot;)/g)) {
+    for (const mm of far.matchAll(/(?:data-value|data-state|data-tab|aria-label|value)="([A-Za-z-]{3,32})"|(?:"|&quot;)tier(?:"|&quot;):\[0,(?:"|&quot;)([A-Za-z-]{3,32})(?:"|&quot;)/g)) {
       const v = (mm[1] || mm[2] || '').toLowerCase();
-      if (SVC_WORDS.test(v) && mm.index > at && !far.slice(mm.index).includes('</table>')) { at = mm.index; tab = v; } // marker must belong to this table's pane
+      // Pane ids carry the tier as a word: "flex", "flex-tier", "standard-paid", "off-peak".
+      const word = /off-?peak/.test(v) ? 'off-peak' : v.split('-').find((x) => SVC_WORDS.test(x));
+      if (word && mm.index > at && !far.slice(mm.index).includes('</table>')) { at = mm.index; tab = word; } // marker must belong to this table's pane
     }
     // Context-length pane (Short / Long): the nearest pane marker before the table, never a tab trigger button.
     let ctx = null, cat = -1;
@@ -528,6 +530,23 @@ export function parseVendorPricingHtml(vendor, html) {
   for (const p of promotionsFrom(text)) for (const id of p.models) {
     const r = records.get(id); if (!r) continue;
     for (const a of r.dims) if (a.mod.svc === p.svc) { a.valid_until = p.valid_until; a.promo_excerpt = p.excerpt; }
+    // The rate that applies after the promotion, when the vendor states it as a multiple of Standard
+    // ("Starting March 1, Ultrafast costs 6x the Standard rate"): priced from that date, labelled as derived.
+    if (p.after_multiplier) for (const a of r.dims.filter((x) => x.mod.svc === 'standard' && !x.mod.batch && ['input', 'output', 'cache_read', 'cache_write'].includes(x.dim) && !x.starts_at)) {
+      const usd = mulRate(a.usd, p.after_multiplier); if (usd === null) continue;
+      r.dims.push({ dim: a.dim, usd, tier: a.tier, mod: { ...a.mod, svc: p.svc }, starts_at: p.valid_until, derived: 'POST_PROMO_MULTIPLIER', promo_excerpt: p.after_excerpt });
+    }
+  }
+  // Peak / off-peak hours ("Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday"): the kernel
+  // prices a request with a timestamp at the off-peak rate outside these hours.
+  const peak = peakScheduleFrom(text);
+  if (peak) for (const r of records.values()) if (r.dims.some((a) => a.mod.svc === 'off_peak')) r.peak_schedule = peak;
+  // Retired names the vendor still accepts and bills as a current model ("The legacy names X and Y are still accepted
+  // ... billed at the Flash price").
+  for (const l of legacyNamesFrom(text)) {
+    const legacyIds = new Set(l.names.map((n) => canonicalId(n, vendor)));
+    const target = [...records.values()].filter((r) => r.model_id.includes(l.target) && !legacyIds.has(r.model_id) && r.dims.length).sort((a, b) => a.model_id.length - b.model_id.length)[0];
+    if (target) target.legacy_names = [...new Set([...(target.legacy_names || []), ...l.names])];
   }
   // A long-context price boundary stated in prose ("Use Short for up to 272,000 input tokens. Above that, use Long")
   // whose Long rates were not extracted: recorded so prompts above it are TIER_UNVERIFIED, never priced at Short.
@@ -563,6 +582,33 @@ export function noticesFrom(text, vendor) {
   return out;
 }
 
+/** price x multiplier, exact decimal ("0.3" x "6" = "1.8"). */
+function mulRate(usd, mult) {
+  const a = toScaled(usd, RATE_SCALE), m = toScaled(mult, 6);
+  return a === null || m === null ? null : fromScaled((a * m) / 1000000n, RATE_SCALE);
+}
+
+/** "Peak hours are 01:00 - 04:00 and 06:00 - 10:00 UTC, Monday through Friday, excluding ... holidays" */
+export function peakScheduleFrom(text) {
+  const m = /peak hours are\s+((?:\d{1,2}:\d{2}\s*[-\u2013\u2014to]+\s*\d{1,2}:\d{2}(?:\s*(?:,|and)\s*)?){1,6})\s*UTC\b([^.]{0,160})/i.exec(String(text || ''));
+  if (!m) return null;
+  const windows = [...m[1].matchAll(/(\d{1,2}:\d{2})\s*[-\u2013\u2014to]+\s*(\d{1,2}:\d{2})/g)].map((w) => [w[1].padStart(5, '0'), w[2].padStart(5, '0')]);
+  if (!windows.length) return null;
+  const weekdays = /monday\s+(?:through|to|-)\s+friday|weekdays/i.test(m[2]);
+  return { tz: 'UTC', days: weekdays ? [1, 2, 3, 4, 5] : [0, 1, 2, 3, 4, 5, 6], windows, holidays_excluded: /holiday/i.test(m[2]), excerpt: m[0].slice(0, 220) };
+}
+
+/** "The legacy names a and b are still accepted ... billed at the Flash price" -> [{ names, target }] */
+export function legacyNamesFrom(text) {
+  const out = [];
+  for (const m of String(text || '').matchAll(/legacy names?\s+(.{3,200}?)\s+(?:are|is)\s+still accepted((?:[^.]|\.(?=\d)){0,300})/gi)) {
+    const names = m[1].split(/\s*,\s*|\s+and\s+/).map((x) => x.trim().replace(/[`'"]/g, '')).filter((x) => /^[a-z0-9][a-z0-9.\-]{2,80}$/i.test(x));
+    const t = /billed at the\s+([a-z0-9.\- ]{2,40}?)\s+price/i.exec(m[2]);
+    if (names.length && t) out.push({ names, target: t[1].trim().toLowerCase().replace(/\s+/g, '-') });
+  }
+  return out;
+}
+
 /** "Promotional <Tier> pricing for <A> and <B> ends <Month D, YYYY> (Pacific time)" -> [{ svc, models, valid_until }]. */
 export function promotionsFrom(text, vendor = 'openai') {
   const out = [];
@@ -574,7 +620,11 @@ export function promotionsFrom(text, vendor = 'openai') {
     const parts = m[2].split(/\s*,\s*|\s+and\s+/).map((x) => x.trim()).filter(Boolean);
     const family = parts[0].includes(' ') ? parts[0].slice(0, parts[0].lastIndexOf(' ')) : '';
     const models = parts.map((x) => (/\d/.test(x) || !family ? x : `${family} ${x}`)).map((x) => canonicalId(x, vendor)).filter(Boolean);
-    out.push({ svc: m[1].toLowerCase(), models, valid_until: end, excerpt: m[0].slice(0, 200) });
+    // "Starting March 1, Ultrafast costs 6x the Standard rate" right after the promotion: the post-promotion rate.
+    const after = /starting\s+[a-z]+\s+\d{1,2}(?:,\s*\d{4})?,?\s+([a-z-]+)\s+costs\s+([0-9]+(?:\.[0-9]+)?)\s*[x\u00d7]\s+the\s+standard\s+rate[^.]{0,80}/i.exec(String(text).slice(m.index + m[0].length, m.index + m[0].length + 400));
+    const svc = m[1].toLowerCase();
+    out.push({ svc, models, valid_until: end, excerpt: m[0].slice(0, 200),
+      ...(after && after[1].toLowerCase() === svc ? { after_multiplier: after[2], after_excerpt: after[0].slice(0, 200) } : {}) });
   }
   return out;
 }

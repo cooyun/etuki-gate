@@ -1,15 +1,18 @@
 // Consolidation: observations -> model documents with field-level quorum, anomaly gates and price history.
 // Pure ESM; runs on the collector host (gw-sg / CI). The Worker never consolidates.
-import { modelSlug, canonicalVendor } from './resolve.mjs';
+import { modelSlug, canonicalVendor, canonicalId } from './resolve.mjs';
 import { parseRate, absBig, toCount } from './decimal.mjs';
 import { stableStringify } from './sources.mjs';
 
 const AGREE_REL_PPM = 5000n; // 0.5 %: different datasets round differently
 export const STATUS_RANK = { VERIFIED: 0, AUTHORITATIVE_SINGLE: 1, CORROBORATED_SECONDARY: 2, SECONDARY_SINGLE: 3, NEEDS_REVIEW: 7, CONFLICT: 8, REJECTED: 9 };
 export const LEDGER_GRADE = new Set(['VERIFIED', 'AUTHORITATIVE_SINGLE']);
+// Vendors whose pricing page lists their whole catalog (checked by hand; add a vendor only after checking).
+const COMPLETE_VENDOR_PAGES = new Set(['deepseek']);
 const HISTORY_CAP = 300;
 
-const keyOf = (a, wildTtl = false) => [a.dim, a.tier?.gt ?? '', a.tier?.lte ?? '', a.mod?.batch ? 1 : 0, a.mod?.geo || 'global', wildTtl ? '*' : a.mod?.ttl ?? '', a.mod?.svc || 'standard'].join('|');
+// starts_at separates a rate announced for a later date (post-promotion) from the rate in force now.
+const keyOf = (a, wildTtl = false) => [a.dim, a.tier?.gt ?? '', a.tier?.lte ?? '', a.mod?.batch ? 1 : 0, a.mod?.geo || 'global', wildTtl ? '*' : a.mod?.ttl ?? '', a.mod?.svc || 'standard', a.starts_at || ''].join('|');
 const sameDimFamily = (a, b) => a.dim === b.dim && !!a.mod?.batch === !!b.mod?.batch && (a.mod?.svc || 'standard') === (b.mod?.svc || 'standard') && (a.mod?.geo || 'global') === (b.mod?.geo || 'global');
 function agrees(x, y) {
   const a = parseRate(x), b = parseRate(y);
@@ -226,12 +229,14 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
       // Vendor free tier: from this run's vendor page; carried forward (with its last confirmation) only when that page failed.
       ...(() => {
         const ft = recs.find((r) => r.free_tier && r.kind === 'vendor_page');
-        if (ft) return { vendor_free_tier: { ...ft.free_tier, source: ft.source, url: ft.url, confirmed_at: ft.at } };
+        if (ft) return { vendor_free_tier: { ...ft.free_tier, source: ft.source, url: ft.url, confirmed_at: ft.at, since: prev?.vendor_free_tier?.since || first_seen[ft.source] || ft.at } };
         const pv = prev?.vendor_free_tier;
         return pv && failedSources.has(pv.source) ? { vendor_free_tier: { ...pv, carried_forward: 'SOURCE_OUTAGE' } } : {};
       })(),
       ...((recs.find((r) => r.expiration_date && !isFreeChannel(r.channel))?.expiration_date || prev?.expiration_date) ? { expiration_date: recs.find((r) => r.expiration_date && !isFreeChannel(r.channel))?.expiration_date || prev.expiration_date } : {}),
     };
+    const legacy = [...new Set(recs.flatMap((r) => r.legacy_names || []))];
+    if (legacy.length) doc.legacy_names = legacy;
     const tiers = new Map();
     for (const r of recs) for (const d of r.dims || []) if (d.tier?.gt) tiers.set(`${r.source}|${d.tier.gt}`, { source: r.source, channel: r.channel, threshold: d.tier.gt });
     // Boundaries the vendor states without published rates above them (prices above stay unverified).
@@ -248,9 +253,19 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
       const ev = (r, usd) => ({ src: r.source, usd, url: r.url, at: r.at, sha: r.sha });
       const authByKey = new Map();
       for (const r of authRecs) for (const d of r.dims) { const k = keyOf(d); if (!authByKey.has(k)) authByKey.set(k, { atom: d, evs: [] }); authByKey.get(k).evs.push(ev(r, d.usd)); }
-      for (const [k, { atom, evs }] of authByKey) {
-        const authValues = new Set(evs.map((e) => e.usd));
+      for (const [k, entry] of authByKey) {
+        let { atom, evs } = entry;
+        let authValues = new Set(evs.map((e) => e.usd));
         const sec = secRecs.flatMap((r) => r.dims.filter((d) => keyOf(d, true) === keyOf(atom, true) && ttlCompatible(d, atom)).map((d) => ev(r, d.usd)));
+        // One vendor page yielding several values for the same key is an extraction ambiguity (e.g. tier tabs the parser
+        // could not tell apart), not a vendor disagreement. Keep the one value independent sources confirm; otherwise CONFLICT.
+        if (authValues.size > 1 && new Set(evs.map((e) => e.src)).size === 1) {
+          const backed = [...authValues].filter((v) => sec.some((e) => agrees(e.usd, v)));
+          if (backed.length === 1) {
+            discrepancies.push({ model: id, channel, key: k, reason: 'VENDOR_PAGE_AMBIGUOUS', values: [...authValues], kept: backed[0], at: now });
+            atom = { ...atom, usd: backed[0], resolved: 'VENDOR_PAGE_AMBIGUOUS' }; evs = evs.filter((e) => e.usd === backed[0]); authValues = new Set([backed[0]]);
+          }
+        }
         const agree = sec.filter((e) => agrees(e.usd, atom.usd)), disagree = sec.filter((e) => !agrees(e.usd, atom.usd));
         let status = authValues.size > 1 ? 'CONFLICT' : agree.length ? 'VERIFIED' : 'AUTHORITATIVE_SINGLE';
         if (status !== 'CONFLICT' && !agree.length && new Set(disagree.map((e) => e.src)).size >= 2 && disagree.every((e) => agrees(e.usd, disagree[0].usd))) { // two independent sources, not one source listed twice
@@ -309,12 +324,37 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
       // channel status = weakest ledger-relevant core dimension (input/output) status
       const core = cur.filter((a) => (a.dim === 'input' || a.dim === 'output') && !a.mod?.batch && (a.mod?.svc || 'standard') === 'standard' && !a.derived);
       const coreStatus = core.length ? core.map((a) => a.status).sort((a, b) => (STATUS_RANK[b] ?? 5) - (STATUS_RANK[a] ?? 5))[0] : status;
-      doc.channels[channel] = { status: coreStatus, write_premium: writePremium, atoms: dedupeHistory(atoms), retrieved_at: now };
+      const peak = authRecs.find((r) => r.peak_schedule)?.peak_schedule;
+      doc.channels[channel] = { status: coreStatus, write_premium: writePremium, atoms: dedupeHistory(atoms), retrieved_at: now, ...(peak ? { peak_schedule: peak } : {}) };
     }
     const chStatuses = Object.values(doc.channels).map((c) => c.status);
     doc.best_status = chStatuses.sort((a, b) => (STATUS_RANK[a] ?? 5) - (STATUS_RANK[b] ?? 5))[0] || 'DISCOVERED';
     if (!Object.keys(doc.channels).length && !recs.some((r) => r.discovery) && !prev) continue;
     models[id] = doc;
+  }
+  // Retired names the vendor still accepts and bills as a current model: their vendor channel is the current model's.
+  for (const d of Object.values(models)) {
+    const vkey = `vendor:${d.vendor}`, vch = d.channels?.[vkey];
+    if (!d.legacy_names || !vch) continue;
+    for (const name of d.legacy_names) {
+      const lid = canonicalId(name, d.vendor); if (!lid || lid === d.id) continue;
+      if (!d.aliases.includes(name)) d.aliases.push(name);
+      const L = models[lid]; if (!L) continue;
+      const old = L.channels?.[vkey];
+      L.billed_as = d.id;
+      L.channels = { ...L.channels, [vkey]: { ...vch, legacy_billed_as: d.id,
+        atoms: [...(old?.atoms || []).filter((a) => a.to != null), ...vch.atoms.filter((a) => a.to == null).map((a) => ({ ...a, derived: a.derived || 'LEGACY_NAME_BILLED_AS' }))] } };
+      L.best_status = vch.status;
+    }
+  }
+  // Vendors whose pricing page lists every model they sell: a model of that vendor missing from a healthy page is
+  // flagged, so a stale secondary price (e.g. a retired alias) is not taken as current.
+  const okPages = new Set(observations.filter((o) => o.ok && o.kind === 'vendor_page').map((o) => o.source.split(':')[1]));
+  for (const d of Object.values(models)) {
+    if (!COMPLETE_VENDOR_PAGES.has(d.vendor) || !okPages.has(d.vendor) || d.billed_as) { if (d.vendor_unlisted && okPages.has(d.vendor)) delete d.vendor_unlisted; continue; }
+    const listed = (d.sources || []).some((s) => s.startsWith(`vendor:${d.vendor}:pricing`));
+    if (!listed) d.vendor_unlisted = { since: d.vendor_unlisted?.since || now, note: 'Not on the vendor pricing page; prices below come from secondary sources and may be outdated.' };
+    else delete d.vendor_unlisted;
   }
   // Dated vendor announcements from healthy vendor pages, with their source (never applied to prices).
   const notices = observations.filter((o) => o.ok && o.kind === 'vendor_page').flatMap((o) => (o.vendor_notices || []).map((n) => ({ ...n, url: o.final_url || o.url, seen_at: o.retrieved_at })));
@@ -460,7 +500,7 @@ export function freeModels(models, now, { endedDays = 30 } = {}) {
     const call = VENDOR_FREE_CALL[d.vendor] || { provider: d.vendor, base_url: null, needs_key: null, limits: null };
     const use = freeUseOf(d);
     active.push({ id: d.id, name: d.name, vendor: d.vendor, channel: `vendor:${d.vendor}`, kind: 'vendor_free_tier', use, context_window: d.context_window ?? null,
-      free_since: null, last_confirmed_at: ft.confirmed_at || null, valid_until: null, model_retires_at: d.expiration_date ?? null,
+      free_since: ft.since || null, last_confirmed_at: ft.confirmed_at || null, valid_until: null, model_retires_at: d.expiration_date ?? null,
       used_to_improve_products: ft.used_to_improve_products ?? null, carried_forward: ft.carried_forward || null,
       // The OpenAI-compatible base URL serves chat models only; speech, realtime and robotics models link to the vendor page.
       call: { provider: call.provider, base_url: use === 'chat' ? call.base_url : null, model: nativeModelId(d), page: ft.url || null, needs_key: call.needs_key, limits: call.limits } });

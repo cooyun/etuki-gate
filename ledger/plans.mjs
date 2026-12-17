@@ -15,8 +15,8 @@ export const PLANS = [
     pitch: 'Org-wide CI cache gates, team spend attribution and monthly finance packs.',
     limits: { hosted_calls_per_day: 75000, rows_per_call: 5000000, explain_depth: 4, time_machine_days: null, fingerprint_matches: 50, alerts: 250, signed_reports_per_month: null, ci_repos: null, seats: 10, webhooks: true, history_days: null, export: true, support: 'Shared Slack/email, same business day' } },
   { id: 'enterprise', checkout: { monthly: 'BILL_ENTERPRISE_MONTHLY' }, name: 'Enterprise', audience: 'Finance-grade governance', price: { monthly: 999, from: true },
-    pitch: 'Dedicated collector node, private contract rates, SSO and an SLA.',
-    limits: { hosted_calls_per_day: 500000, rows_per_call: 50000000, explain_depth: 4, time_machine_days: null, fingerprint_matches: 100, alerts: null, signed_reports_per_month: null, ci_repos: null, seats: null, webhooks: true, history_days: null, export: true, support: 'Named engineer, 99.9% SLA' } },
+    pitch: 'Dedicated collector node, private contract rates, private deployment and a written uptime commitment in the order form.',
+    limits: { hosted_calls_per_day: 500000, rows_per_call: 50000000, explain_depth: 4, time_machine_days: null, fingerprint_matches: 100, alerts: null, signed_reports_per_month: null, ci_repos: null, seats: null, webhooks: true, history_days: null, export: true, support: 'Named engineer; uptime commitment in the order form' } },
 ];
 export const ONE_TIME = [
   { id: 'audit_pack', checkout: { once: 'FULL_AUDIT_29' }, name: 'Signed Audit Pack', price: 29, pitch: 'One server-signed reconciliation report for up to 100 priced rows, plus 30 days of Pro limits.', grants_plan: 'pro', grants_days: 30 },
