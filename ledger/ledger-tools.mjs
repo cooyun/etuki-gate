@@ -6,6 +6,7 @@ import { toCount, usd30, parseUsd30, ratio, absBig } from './decimal.mjs';
 import { leafHash, merkleProof, verifyProof, verifyManifest } from './sign.mjs';
 import { sha256Hex, stableStringify } from './sources.mjs';
 import { scoreOf, channelsOf, runCost, workloadOf } from './router.mjs';
+import { provenanceOf } from './provenance.mjs';
 
 const ro = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const tok = { type: ['integer', 'string'] };
@@ -69,7 +70,7 @@ export const LEDGER_TOOL_DEFS = [
   def('ledger_evidence_trace', 'Provenance of a single price figure', 'WHEN TO USE: Before trusting or quoting a price, see exactly which sources published it, when, with which page hash, whether they agree, and any open disagreement.', { model: str, channel: str, dim: str }, ['model']),
   def('ledger_merkle_proof', 'Cryptographic inclusion proof for a model\u2019s rate card', 'WHEN TO USE: Prove offline that the rate card you rely on is exactly the one in the signed ledger: leaf hash, Merkle path, root and Ed25519 signature check.', { model: str }, ['model']),
   def('ledger_dispute_bundle', 'Self-contained evidence pack for a billing dispute', 'WHEN TO USE: Turn one charge into a dispute-ready bundle: exact expected cost per line, the price atoms used with their sources and page hashes, the variance explanation, the Merkle proof and one SHA-256 digest of the whole bundle.', { model: str, usage: usageP, actual_billed_usd: str, channel: str, at: str, include_proof: { type: 'boolean', default: true }, allow_single_source: { type: 'boolean', default: false } }, ['model', 'usage']),
-  def('ledger_freshness_guard', 'Fail-closed freshness gate for automated billing decisions', 'WHEN TO USE: Before an automated decision (alerts, chargebacks, routing), check that every model\u2019s price evidence is newer than your limit. Returns ALLOW or BLOCK per model with the evidence age.', { models, max_age_hours: { type: 'number', default: 48 }, channel: str }, ['models']),
+  def('ledger_freshness_guard', 'Fail-closed freshness gate for automated billing decisions', 'WHEN TO USE: Before an automated decision (alerts, chargebacks, routing), check that every model\u2019s price evidence is newer than your limit. Returns ALLOW or BLOCK per model with the evidence age, per-source timestamps (last polled, last rate change) and a stale-consensus flag (aggregators agree but the vendor page has not confirmed the price in 14 days).', { models, max_age_hours: { type: 'number', default: 48 }, channel: str, block_stale_consensus: { type: 'boolean', default: false, description: 'Also BLOCK when stale_consensus_flag is true.' } }, ['models']),
   def('market_channel_spread', 'Same model, every channel: markup matrix', 'WHEN TO USE: Compare the vendor price with every cloud, router and host selling the same weights: per-dimension price, markup vs the vendor and, with a workload, the exact cost on each channel.', { model: str, ...W }, ['model']),
   def('market_price_moves_impact', 'What recent price changes did to your bill', 'WHEN TO USE: Apply every recorded price change in a window to your own monthly token mix and see the dollar impact per change and in total.', { usage_mix: { type: 'array', maxItems: 50, items: { type: 'object' }, description: 'Each: {model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens} per month.' }, days: { type: 'integer', default: 30 } }, ['usage_mix']),
   def('market_vendor_lead_time', 'Vendor-first discovery lead time', 'WHEN TO USE: How many hours vendors list new models before aggregators, per vendor and per model, for recent releases.', { vendor: str, days: { type: 'integer', default: 45 } }),
@@ -167,9 +168,13 @@ export const ledgerHandlers = {
       const ats = c ? (d.channels[c].atoms || []).filter((x) => x.to == null).flatMap((x) => (x.ev || []).map((e) => ms(e.at))).filter((x) => x !== null) : [];
       const newest = ats.length ? Math.max(...ats) : null, age = newest === null ? null : (now - newest) / 3600e3;
       const grade = c && ['VERIFIED', 'AUTHORITATIVE_SINGLE'].includes(d.channels[c].status);
-      const decision = newest !== null && age <= max && grade ? 'ALLOW' : 'BLOCK';
+      const pv = provenanceOf(d, now);
+      // Optional: also block when the vendor price rests on aggregator agreement the vendor page has not confirmed recently.
+      const staleBlock = a.block_stale_consensus === true && pv.stale_consensus_flag;
+      const decision = newest !== null && age <= max && grade && !staleBlock ? 'ALLOW' : 'BLOCK';
       return { model: d.id, channel: c, status: c ? d.channels[c].status : null, newest_evidence_at: iso(newest), age_hours: age === null ? null : Math.round(age * 10) / 10, decision,
-        reason: decision === 'ALLOW' ? null : !c ? 'NO_CHANNEL' : !grade ? 'NOT_VENDOR_PUBLISHED' : newest === null ? 'NO_EVIDENCE_TIME' : 'EVIDENCE_TOO_OLD' };
+        reason: decision === 'ALLOW' ? null : !c ? 'NO_CHANNEL' : !grade ? 'NOT_VENDOR_PUBLISHED' : newest === null ? 'NO_EVIDENCE_TIME' : age > max ? 'EVIDENCE_TOO_OLD' : 'STALE_CONSENSUS',
+        vendor_page_verified_utc: pv.vendor_page_verified_utc, stale_consensus_flag: pv.stale_consensus_flag, stale_consensus_reason: pv.stale_consensus_reason, source_timestamps: pv.source_timestamps };
     });
     for (const q of unresolved) rows.push({ model: q, decision: 'BLOCK', reason: 'MODEL_NOT_IN_LEDGER' });
     return out(T, ctx, { status: rows.every((r) => r.decision === 'ALLOW') ? 'ALLOW' : 'BLOCK', max_age_hours: max, models: rows });

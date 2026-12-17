@@ -12,6 +12,7 @@ import { auditTeam, parseExport } from './audit.mjs';
 import { routerHandlers } from './router-tools.mjs';
 import { suiteHandlers } from './suites.mjs';
 import { ledgerHandlers } from './ledger-tools.mjs';
+import { decorateTaskEconomics } from './task-economics.mjs';
 
 const DAY = 86400e3;
 const base = (tool, ctx, extra = {}) => ({ tool_executed: tool, plan: ctx.plan?.id || 'free', evaluated_at: new Date(ctx.now).toISOString(), ...extra });
@@ -293,6 +294,8 @@ H.get_compute_job = async (a, ctx) => (typeof ctx.job === 'function' ? ctx.job(S
 
 export async function callTool(name, args, ctx) {
   if (!TOOL_NAMES.includes(name) || !H[name]) return { status: 'UNKNOWN_TOOL', tool: name, available: TOOL_NAMES };
-  return H[name](args && typeof args === 'object' ? args : {}, ctx);
+  const a = args && typeof args === 'object' ? args : {};
+  // Contracted rates and cause-split retries (contract_discount_multiplier, provider_infra_retry_rate, model_prompt_retry_rate).
+  return decorateTaskEconomics(name, a, await H[name](a, ctx));
 }
 export const FAILED_STATUSES = new Set(['UNKNOWN_TOOL', 'MODEL_NOT_IN_LEDGER', 'INVALID_USAGE', 'INVALID_AT', 'REFUSED_CREDENTIAL', 'INVALID_BILLED_AMOUNT']);

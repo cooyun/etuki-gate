@@ -2,6 +2,7 @@
 import { toCount } from './decimal.mjs';
 import { normalizeUsage } from './kernel.mjs';
 import * as R from './router.mjs';
+import { TASK_ECON_PROPS } from './task-economics.mjs';
 
 const ro = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const tok = { type: ['integer', 'string'] };
@@ -25,7 +26,8 @@ const def = (name, title, description, properties, required = []) => ({ name, ti
 export const AUTO_ROUTE_DEF = def('auto_route_task_by_quality_tier', 'Route a task to the cheapest of your agent\u2019s models without lowering quality',
   'WHEN TO USE: Before sending a request (or configuring an agent), pick the model, channel and service tier among the models your agent supports. Same-weights savings first (cheaper channel you can use, batch/flex within the deadline, warm cache); a different model only when your eval scores or the ledger\u2019s published benchmark show it is at least quality_floor x the current model. OUTPUT: decision, exact cost before/after, levers, quality guarantee and every excluded model with the reason.',
   { supported_models: supported, ...quality, ...workload, task_instruction: { type: 'string' }, quality_tier: { type: 'string', enum: ['budget', 'balanced', 'frontier'], description: 'Kept for compatibility. quality_floor decides.' },
-    vendors: { type: 'array', items: { type: 'string' }, description: 'Deprecated: use supported_models.' }, context_tokens: tok, required_input_modalities: { type: 'array', items: { type: 'string' } }, max_candidates: { type: 'integer' } });
+    vendors: { type: 'array', items: { type: 'string' }, description: 'Deprecated: use supported_models.' }, context_tokens: tok, required_input_modalities: { type: 'array', items: { type: 'string' } }, max_candidates: { type: 'integer' },
+    ...TASK_ECON_PROPS });
 
 export const ROUTER_TOOL_DEFS = [
   def('route_same_weights_failover', 'Same-weights failover chain across your channels',

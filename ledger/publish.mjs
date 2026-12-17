@@ -6,6 +6,7 @@ import { sha256Hex } from './sources.mjs';
 import { LISTED_TOOL_NAMES as TOOL_NAMES } from './tool-defs.mjs';
 import { vendorGrade } from './compare.mjs';
 import { cardFromEntry, FEATURED_STATUSES, DIR_PAGE } from './cards.mjs';
+import { provenanceRow } from './provenance.mjs';
 
 const SHARD_BYTES = 1_200_000; // D1 string limit is 2 MB per value; stay well under it
 const CHANGES_KEEP = 2000;
@@ -83,6 +84,7 @@ export async function buildDocs(consolidated, { prevChanges = [], now = new Date
     ...shard('priced', priced, 900_000),
     ...shard('docs', ids.map((id) => models[id])),
     ...shard('leaves', ids.map((id, i) => [id, leaves[i]])),
+    ...shard('provenance', ids.map((id) => provenanceRow(models[id], Date.parse(now))), 900_000),
     ...vendorShards(models, ids),
     { key: 'priced:vendor', value: pricedVendor },
     { key: 'cards:featured', value: featured },

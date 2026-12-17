@@ -1,6 +1,7 @@
 import { AUTO_ROUTE_DEF, ROUTER_TOOL_DEFS } from './router-tools.mjs';
 import { LEDGER_TOOL_DEFS, JOB_TOOL_DEF } from './ledger-tools.mjs';
 import { SUITE_DEFS, MERGED_TOOL_NAMES } from './suites.mjs';
+import { TASK_ECON_PROPS } from './task-economics.mjs';
 // The Etuki MCP tools (count = TOOL_DEFS.length, the single source for every surface): names are stable; behaviour is backed by the collected ledger.
 const usageSchema = {
   type: 'object', additionalProperties: true,
@@ -66,7 +67,8 @@ export const TOOL_DEFS = [
     inputSchema: { type: 'object', additionalProperties: false, required: ['model'], properties: { model: modelProp, channel: channelProp, usage: usageSchema,
       prompt_tokens: { type: ['integer', 'string'] }, completion_tokens: { type: ['integer', 'string'] }, cached_tokens: { type: ['integer', 'string'] },
       actual_billed_usd: { type: 'string' }, at: atProp, inference_geo: { type: 'string' }, batch: { type: 'boolean' }, service_tier: { type: 'string' }, tolerance_usd: { type: 'string' }, explain: { type: 'boolean' },
-      allow_single_source: { type: 'boolean', description: 'Reconcile against rates backed by a single secondary source (default false: estimate only, verdict UNVERIFIED_RATE).' } } } },
+      allow_single_source: { type: 'boolean', description: 'Reconcile against rates backed by a single secondary source (default false: estimate only, verdict UNVERIFIED_RATE).' },
+      ...TASK_ECON_PROPS } } },
   { name: 'optimize_prompt_cache_layout', title: 'Prompt layout and breakpoint plan',
     description: 'WHEN TO USE: Given static prefix, dynamic middle and output sizes plus request rate, compare layouts (volatile-first vs static-first with breakpoints) on the ledger, check minimum cacheable length, and return where to place breakpoints for the vendor\'s caching model.',
     annotations: { title: 'Prompt layout plan', ...ro },
