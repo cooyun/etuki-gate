@@ -9,7 +9,7 @@
     {
       "name": "etuki-finops",
       "source": "./",
-      "description": "Prompt-cache break doctor, 563+ live LLM pricing oracle, browser-local .jsonl & CSV bill auditor, and PR cost-regression gate (Windows, macOS & Linux \u2022 MIT License)."
+      "description": "AI FinOps MCP on a signed LLM price ledger with per-field source evidence (vendor pricing pages first, public datasets as cross-checks): bill reconciliation, prompt-cache audit, long-context tiers and cost routing."
     }
   ]
 }

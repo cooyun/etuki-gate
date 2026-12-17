@@ -106,7 +106,8 @@ export function selectChannel(doc, channel) {
 }
 
 function candidates(atoms, dim, want, atMs) {
-  return atoms.filter((a) => a.dim === dim && activeAt(a, atMs) && !['CONFLICT', 'REJECTED', 'NEEDS_REVIEW'].includes(a.status)).filter((a) => {
+  // A promotional rate with a published end date stops pricing after it (the post-promo rate is then unknown, never the promo).
+  return atoms.filter((a) => a.dim === dim && activeAt(a, atMs) && !(a.valid_until && atMs >= isoMs(a.valid_until)) && !['CONFLICT', 'REJECTED', 'NEEDS_REVIEW'].includes(a.status)).filter((a) => {
     const m = modOf(a);
     return m.batch === want.batch && m.svc === want.svc && (want.ttl === undefined || m.ttl === want.ttl);
   });
@@ -140,7 +141,8 @@ function rateFor(ch, dim, want, basis, atMs) {
   if (!hit) return { status: 'TIER_GAP' };
   const rate = parseRate(hit.usd);
   if (rate === null) return { status: 'MISSING' };
-  return { status: 'OK', atom: hit, rate, mult, notes: [geoNote, batchNote, histNote].filter(Boolean) };
+  const promoNote = hit.valid_until ? `PROMO_RATE_UNTIL_${String(hit.valid_until).slice(0, 10)}` : null;
+  return { status: 'OK', atom: hit, rate, mult, notes: [geoNote, batchNote, histNote, promoNote].filter(Boolean) };
 }
 
 function smallestTierThreshold(doc, ch) {
@@ -315,7 +317,13 @@ export function reconcile(doc, usageRaw, billed, opts = {}) {
   const priced = priceUsage(doc, u, opts);
   const billed30 = billed === undefined || billed === null || billed === '' ? null : parseUsd30(billed);
   const tol30 = parseUsd30(opts.tolerance_usd ?? DEFAULT_TOLERANCE_USD) ?? 0n;
-  const verdict = billed !== undefined && billed !== null && billed !== '' && billed30 === null ? 'INVALID_BILLED_AMOUNT' : verdictOf(priced, billed30, tol30);
+  let verdict = billed !== undefined && billed !== null && billed !== '' && billed30 === null ? 'INVALID_BILLED_AMOUNT' : verdictOf(priced, billed30, tol30);
+  // Data commitment 'single-source-opt-in' (lib/data-sla.ts): a rate backed by one secondary source can price a plan,
+  // but it never decides whether a bill matches, is over or is under. The estimate stays visible; the verdict and the
+  // variance are withheld unless the caller opts in with allow_single_source.
+  const singleSource = priced.ok ? [...new Set(priced.lines.filter((l) => l.status === 'SECONDARY_SINGLE').map((l) => l.dim))] : [];
+  const singleGated = singleSource.length > 0 && !opts.allow_single_source && ['MATCH', 'ABOVE_RATE_CARD', 'BELOW_RATE_CARD'].includes(verdict);
+  if (singleGated) verdict = 'UNVERIFIED_RATE';
   const out = {
     verdict, model: doc?.id ?? null, channel: priced.channel, channel_status: priced.channel_status ?? null,
     priced_at: opts.at || null, usage_convention: u.convention,
@@ -325,8 +333,11 @@ export function reconcile(doc, usageRaw, billed, opts = {}) {
     expected_usd_display: priced.expected30 === null ? null : roundUsd(priced.expected30, 6),
     known_subtotal_usd: priced.known_subtotal30 !== undefined ? usd30(priced.known_subtotal30) : null,
     billed_usd: billed30 === null ? null : usd30(billed30),
-    variance_usd: billed30 === null || priced.expected30 === null ? null : usd30(billed30 - priced.expected30),
-    lines: priced.lines, issues: priced.issues, stale: priced.stale, evidence_newest_at: priced.evidence_newest_at,
+    variance_usd: singleGated || billed30 === null || priced.expected30 === null ? null : usd30(billed30 - priced.expected30),
+    ...(singleSource.length ? { single_source_dims: singleSource, single_source_policy: singleGated
+      ? 'Rates for these dimensions come from one secondary source: estimate shown, no MATCH/ABOVE/BELOW verdict. Pass allow_single_source=true to reconcile against them anyway.'
+      : 'Rates for these dimensions come from one secondary source.' } : {}),
+    lines: priced.lines, issues: singleSource.length ? [...priced.issues, 'SINGLE_SOURCE_RATE'] : priced.issues, stale: priced.stale, evidence_newest_at: priced.evidence_newest_at,
     grade: priced.ok && priced.lines.every((l) => (l.status === 'VERIFIED' || l.status === 'AUTHORITATIVE_SINGLE') && !(l.notes || []).includes('PRICE_BEFORE_LEDGER_HISTORY')) ? 'LEDGER' : 'INDICATIVE',
     never_zero_policy: 'Unknown rates stay null; they are never priced as $0 and never produce ABOVE_RATE_CARD.',
   };

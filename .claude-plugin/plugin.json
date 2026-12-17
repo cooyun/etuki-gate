@@ -1,6 +1,6 @@
 {
   "name": "etuki-finops",
-  "description": "Cross-platform (Windows, macOS, Linux) AI FinOps & Prompt Cache Doctor: detect cache breaks, lock 4-block static prefixes, fold build logs, compare 563+ live LLM rate cards, and prevent PR token cost regressions.",
+  "description": "AI FinOps MCP on a signed LLM price ledger with per-field source evidence (vendor pricing pages first, public datasets as cross-checks): bill reconciliation, prompt-cache audit, long-context tiers and cost routing.",
   "author": {
     "name": "Rain Lobet",
     "email": "support@etuki.com",
@@ -19,7 +19,8 @@
   ],
   "mcpServers": {
     "etuki-finops": {
-      "type": "http"
+      "type": "http",
+      "url": "https://www.etuki.com/api/v1/mcp"
     }
   }
 }

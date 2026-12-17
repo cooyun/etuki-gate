@@ -223,6 +223,9 @@ const SVC_WORDS = /^(standard|batch|flex|priority|fast|ultrafast|scale|off-?peak
  * Markdoc {% table %} blocks (rows split by ---, cells by "* ") and {% tab title="…" %} panes.
  */
 export function markdownToHtml(md) {
+  if (/<table[\s>]/i.test(String(md || ''))) {
+    return String(md).replace(/\r/g, '').replace(/^\s*(#{1,4})\s+(.*?)\s*(\{#[^}]*\})?\s*$/gm, (_, h, t) => `<h${h.length}>${t.replace(/[*`]+/g, '').trim()}</h${h.length}>`);
+  }
   const esc = (t) => String(t).replace(/\\([$|*_])/g, '$1').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/&lt;br\s*\/?&gt;/gi, '<br>');
   const inline = (t) => esc(String(t).replace(/\{%\s*sup\s*%\}[\s\S]*?\{%\s*\/sup\s*%\}/g, '').replace(/\{%[^%]*%\}/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*`]+/g, '').trim());
   const lines = String(md || '').replace(/\r/g, '').split('\n'); const out = [];
@@ -402,7 +405,8 @@ export function parseVendorPricingHtml(vendor, html) {
   for (const t of extractTables(html)) {
     if (t.rows.length < 2) continue;
     let hdrRows = 1;
-    while (hdrRows < Math.min(3, t.rows.length - 1) && t.rows[hdrRows].every((c) => c.head)) hdrRows++;
+    // A row of <th> cells is a header row only if it carries no price (Google marks the first price row with <th>).
+    while (hdrRows < Math.min(3, t.rows.length - 1) && t.rows[hdrRows].every((c) => c.head) && !t.rows[hdrRows].some((c) => /\$\s*[0-9]/.test(c.text))) hdrRows++;
     const width = Math.max(...t.rows.map((r) => r.length));
     const header = Array.from({ length: width }, (_, i) => [...new Set(t.rows.slice(0, hdrRows).map((r) => r[i]?.text || ''))].join(' ').replace(/\n/g, ' ').trim());
     const body = t.rows.slice(hdrRows);
@@ -467,8 +471,38 @@ export function parseVendorPricingHtml(vendor, html) {
     r.aliases = [...new Set(r.aliases)];
   }
   const text = textOf(html).replace(/\n/g, ' ');
+  // Promotional prices with a published end date ("Promotional Ultrafast pricing for GPT-6.2 Astra and Sol ends
+  // February 28, 2027 (Pacific time)"): the matching service-tier atoms carry valid_until and stop pricing after it.
+  for (const p of promotionsFrom(text)) for (const id of p.models) {
+    const r = records.get(id); if (!r) continue;
+    for (const a of r.dims) if (a.mod.svc === p.svc) { a.valid_until = p.valid_until; a.promo_excerpt = p.excerpt; }
+  }
+  // A long-context price boundary stated in prose ("Use Short for up to 272,000 input tokens. Above that, use Long")
+  // whose Long rates were not extracted: recorded so prompts above it are TIER_UNVERIFIED, never priced at Short.
+  const shortUpTo = /use\s+short\s+(?:pricing\s+|rates\s+)?for\s+(?:prompts\s+)?up\s+to\s+([0-9][0-9,]*)\s*(k)?\s*(?:input\s+)?tokens/i.exec(text);
+  if (shortUpTo) {
+    const thr = String(Number(shortUpTo[1].replace(/,/g, '')) * (shortUpTo[2] ? 1000 : 1));
+    for (const r of records.values()) if (r.dims.some((a) => a.dim === 'input') && !r.dims.some((a) => a.tier)) r.tier_thresholds_unpriced = [thr];
+  }
   const geo = [...text.matchAll(/inference_geo:?\s*["“]?(\w+)["”]?\s*applies a\s*([0-9.]+)\s*x/gi)].map((g) => ({ geo: g[1].toLowerCase(), mult: g[2], excerpt: text.slice(Math.max(0, g.index - 120), g.index + 160) }));
   return { records: [...records.values()].filter((r) => r.dims.length), vendor_multipliers: geo };
+}
+
+const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+/** "Promotional <Tier> pricing for <A> and <B> ends <Month D, YYYY> (Pacific time)" -> [{ svc, models, valid_until }]. */
+export function promotionsFrom(text, vendor = 'openai') {
+  const out = [];
+  const re = /promotional\s+([a-z-]+)\s+(?:pricing|rates?)\s+for\s+(.{3,160}?)\s+ends?\s+([a-z]+)\s+(\d{1,2}),\s*(\d{4})(\s*\(pacific[^)]*\))?/gi;
+  for (const m of String(text || '').matchAll(re)) {
+    const mon = MONTHS.indexOf(m[3].toLowerCase()); if (mon < 0) continue;
+    // Ends at the end of that day: midnight Pacific is 08:00 UTC (PST); otherwise midnight UTC.
+    const end = new Date(Date.UTC(Number(m[5]), mon, Number(m[4]) + 1, m[6] ? 8 : 0)).toISOString();
+    const parts = m[2].split(/\s*,\s*|\s+and\s+/).map((x) => x.trim()).filter(Boolean);
+    const family = parts[0].includes(' ') ? parts[0].slice(0, parts[0].lastIndexOf(' ')) : '';
+    const models = parts.map((x) => (/\d/.test(x) || !family ? x : `${family} ${x}`)).map((x) => canonicalId(x, vendor)).filter(Boolean);
+    out.push({ svc: m[1].toLowerCase(), models, valid_until: end, excerpt: m[0].slice(0, 200) });
+  }
+  return out;
 }
 
 /** Minimum cacheable prompt length, from tables or from "N tokens for Model A, Model B and Model C" lists. */
@@ -506,7 +540,8 @@ async function fetchText(fetchImpl, url, headers = {}, timeoutMs = 30000) {
 // ---------- vendor docs published as Markdown ----------
 const money = (s) => { const m = /\$\s*([0-9]+(?:\.[0-9]+)?)/.exec(String(s || '')); return m ? perMToPerM(m[1]) : null; };
 const pdim = (label) => {
-  const l = String(label || '').toLowerCase();
+  const l = String(label || '').toLowerCase()
+    .replace(/缓存命中|缓存读取/g, 'cache hit').replace(/缓存写入|缓存创建/g, 'cache write').replace(/^输入|^提示/g, 'input').replace(/^输出|^补全/g, 'output');
   if (/cache[d]?\s*(input|hit|read)|cached input|cache hit/.test(l)) return { dim: 'cache_read' };
   if (/cache\s*(write|creation|storage)/.test(l)) return { dim: 'cache_write' };
   if (/^\s*input|prompt/.test(l)) return { dim: 'input' };
@@ -538,12 +573,30 @@ export function parseMarkdownModelPages(vendor, pages) {
   }
   return out;
 }
+/** Visible text of an HTML page, one block per line, plus text inside inline JSON/JS strings (SSR payloads). */
+export function htmlToLines(html) {
+  const s = String(html || '');
+  if (!/<(html|body|div|script)[\s>]/i.test(s)) return s;
+  const scripts = [...s.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]).join('\n');
+  const fromJs = scripts.replace(/\\u0024/gi, '$').replace(/\\n/g, '\n').replace(/\\\//g, '/').replace(/[{}\[\]",:]+/g, '\n');
+  const visible = s.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<\/?(div|p|li|h[1-6]|br|section|article|span|dt|dd|tr|td|th)[^>]*>/gi, '\n').replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&#36;|&dollar;/g, '$');
+  return `${visible}\n${fromJs}`;
+}
 /** Card lists: a model heading followed by "- Input$2.00 / MTok", "- Cache Hit$0.20 / MTok"… */
 export function parseCardList(vendor, text) {
   const out = []; let cur = null;
-  for (const raw of String(text || '').split('\n')) {
+  // Rendered pages put the label and the price on separate lines ("输入" / "$2.00 / MTok"): join them first.
+  const lines = String(text || '').split('\n').map((x) => x.trim()).filter(Boolean);
+  const joined = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (/^\$\s*[0-9.]+\s*\/\s*(MTok|M tokens|1M)/i.test(lines[i + 1] || '') && pdim(lines[i]) && lines[i].length <= 24) { joined.push(`- ${lines[i]}${lines[i + 1]}`); i++; }
+    else joined.push(lines[i]);
+  }
+  for (const raw of joined) {
     const line = raw.trim(); if (!line) continue;
-    const price = /^[-*]\s*([A-Za-z ]+?)\s*\$\s*([0-9.]+)\s*\/\s*(MTok|M tokens|1M)/i.exec(line);
+    const price = /^[-*]\s*([A-Za-z\u4e00-\u9fff ]+?)\s*\$\s*([0-9.]+)\s*\/\s*(MTok|M tokens|1M)/i.exec(line);
     if (price && cur) { const d = pdim(price[1]); const usd = perMToPerM(price[2]); if (d && usd !== null) cur.dims.push({ dim: d.dim, usd, tier: null, mod: { batch: false, geo: 'global', ttl: d.dim === 'cache_write' ? '5m' : null, svc: 'standard' } }); continue; }
     if (/^[-*#]/.test(line) || line.length > 60 || /\$/.test(line)) continue;
     if (/^[A-Z][A-Za-z0-9.\- ]{1,40}$/.test(line)) { if (cur?.dims.length) out.push(cur); cur = mdRec(vendor, line, [line]); }
@@ -580,7 +633,7 @@ export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = (
       return { ...base, ok, error: ok ? null : `NO_RECORDS_EXTRACTED (${pages.length} model pages)`, final_url: url, bytes: res.text.length, sha256, extract_sha256, records, ...extra };
     }
     if (spec.kind === 'vendor_page' && spec.format === 'card_list') {
-      records = parseCardList(spec.vendor, res.text);
+      records = parseCardList(spec.vendor, htmlToLines(res.text));
       const sha256 = await sha256Hex(res.text);
       const extract_sha256 = await sha256Hex(stableStringify({ records: records.map((r) => [r.model_id, r.channel, r.dims]) }));
       const ok = records.length > 0;

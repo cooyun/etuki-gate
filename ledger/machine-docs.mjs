@@ -38,29 +38,56 @@ export function llmsTxt(f, { full = false, brief = null } = {}) {
 }
 
 export function openapi(f) {
+  // API contract version (semver, bumped by hand on a breaking change). The data epoch is reported separately.
+  const API_VERSION = '1.1.0';
+  const ref = (name) => ({ $ref: `#/components/schemas/${name}` });
   const json = { 'application/json': { schema: { type: 'object' } } };
-  const get = (summary, params = []) => ({ get: { summary, parameters: params, responses: { 200: { description: 'OK', content: json } } } });
+  const body = (name) => ({ 'application/json': { schema: ref(name) } });
+  const errors = { 400: { description: 'Invalid input', content: body('Error') }, 404: { description: 'Not found', content: body('Error') },
+    429: { description: 'Rate or daily plan limit reached', content: body('Error') }, 503: { description: 'Ledger or storage unavailable', content: body('Error') } };
+  const get = (summary, params = [], schema = null) => ({ get: { summary, parameters: params, responses: { 200: { description: 'OK', content: schema ? body(schema) : json }, ...errors } } });
   const q = (name, required = false, description = '') => ({ name, in: 'query', required, schema: { type: 'string' }, description });
   const p = (name, description = '') => ({ name, in: 'path', required: true, schema: { type: 'string' }, description });
   const paths = {
     '/api/v1/mcp': { post: { summary: 'MCP Streamable HTTP endpoint (JSON-RPC 2.0)', requestBody: { content: json }, responses: { 200: { description: 'JSON-RPC response', content: json } } }, ...get('Server card') },
     '/api/v1/ledger': get('Ledger summary and endpoints'),
-    '/api/v1/ledger/facts': get('Live counts, sources and data epoch'),
+    '/api/v1/ledger/facts': get('Live counts, sources and data epoch', [], 'Facts'),
     '/api/v1/ledger/search': get('Search all models', [q('q', true), q('vendor'), q('limit')]),
     '/api/v1/ledger/search-index': get('Compact index of every model for client-side search'),
-    '/api/v1/ledger/model/{id}': get('Model document with priced atoms, evidence and history (any id format)', [p('id')]),
+    '/api/v1/ledger/model/{id}': get('Model document with priced atoms, evidence and history (any id format)', [p('id')], 'ModelLookup'),
     '/api/v1/ledger/radar': get('Vendor-first new model radar'),
     '/api/v1/ledger/changes': get('Recent price changes'),
     '/api/v1/ledger/discrepancies': get('Open source disagreements'),
     '/api/v1/ledger/health': get('Per-source collection health'),
     '/api/v1/ledger/brief/{date}': get('Daily brief (omit date for latest)', [p('date')]),
-    '/api/v1/ledger/pack': get('Signed ledger manifest (Merkle root + Ed25519)'),
+    '/api/v1/ledger/pack': get('Signed ledger manifest (Merkle root + Ed25519)', [], 'PackManifest'),
     '/api/v1/ledger/pack/docs/{i}': get('Ledger documents shard', [p('i')]),
     '/api/v1/ledger/pack/leaves/{i}': get('Leaf hashes shard', [p('i')]),
   };
   for (const t of TOOL_DEFS) paths[`/api/v1/ledger/tool/${t.name}`] = { post: { summary: t.title, description: t.description, operationId: t.name,
-    requestBody: { required: true, content: { 'application/json': { schema: t.inputSchema } } }, responses: { 200: { description: 'Tool result', content: json }, 429: { description: 'Daily plan quota exceeded' } },
+    requestBody: { required: true, content: { 'application/json': { schema: t.inputSchema } } }, responses: { 200: { description: 'Tool result', content: body('ToolResult') }, ...errors },
     security: [{}, { license: [] }] } };
-  return { openapi: '3.1.0', info: { title: 'Etuki LLM pricing ledger & FinOps API', version: f?.data_epoch ? `ledger-${f.data_epoch}` : 'ledger', description: 'All tools are available on every plan; plans set limits. Send a license key as Bearer token or X-Etuki-License.' },
-    servers: [{ url: SITE }], components: { securitySchemes: { license: { type: 'http', scheme: 'bearer' } } }, paths };
+  const usd = { type: ['string', 'null'], description: 'Exact decimal USD as a string; null when unknown (never 0 for unknown).' };
+  const atom = { type: 'object', required: ['dim', 'usd', 'status'], properties: { dim: { type: 'string' }, usd, tier: { type: ['object', 'null'] }, mod: { type: 'object' },
+    status: { type: 'string', enum: ['VERIFIED', 'AUTHORITATIVE_SINGLE', 'CORROBORATED_SECONDARY', 'SECONDARY_SINGLE', 'NEEDS_REVIEW', 'CONFLICT', 'REJECTED'] },
+    from: { type: 'string', format: 'date-time' }, to: { type: ['string', 'null'], format: 'date-time' },
+    ev: { type: 'array', items: { type: 'object', properties: { src: { type: 'string' }, usd, url: { type: 'string' }, at: { type: 'string', format: 'date-time', description: 'Capture time of the source page (not the vendor effective date).' }, sha: { type: 'string' } } } } } };
+  const schemas = {
+    Error: { type: 'object', required: ['ok', 'error'], properties: { ok: { const: false }, error: { type: 'string', description: 'Stable machine-readable code, e.g. RATE_LIMITED, ADMIN_AUTH_REQUIRED, STORAGE_UNAVAILABLE.' }, status: { type: 'string' } } },
+    Facts: { type: 'object', required: ['data_epoch', 'models_total', 'models_ledger_grade'], properties: { data_epoch: { type: 'string', format: 'date-time' }, models_total: { type: 'integer' },
+      models_ledger_grade: { type: 'integer', description: 'Models with at least one channel priced from the vendor itself (VERIFIED or AUTHORITATIVE_SINGLE).' }, models_by_status: { type: 'object', additionalProperties: { type: 'integer' } },
+      vendors: { type: 'integer' }, channels: { type: 'integer' }, sources_ok: { type: 'integer' }, sources_total: { type: 'integer' }, sources: { type: 'array', items: { type: 'object' } } } },
+    PackManifest: { type: 'object', required: ['epoch', 'root', 'count'], properties: { epoch: { type: 'string', format: 'date-time' }, root: { type: 'string' }, count: { type: 'integer' }, alg: { const: 'Ed25519' },
+      signature: { type: 'string' }, key_id: { type: 'string' }, public_jwk: { type: 'object' }, leaf_algorithm: { type: 'string' }, node_algorithm: { type: 'string' } } },
+    PriceAtom: atom,
+    ModelLookup: { type: 'object', properties: { resolution: { type: 'object', properties: { query: { type: 'string' }, resolved_id: { type: ['string', 'null'] }, confidence: { type: 'number' } } },
+      model: { type: ['object', 'null'], properties: { id: { type: 'string' }, vendor: { type: 'string' }, name: { type: 'string' }, aliases: { type: 'array', items: { type: 'string' } }, context_window: { type: ['string', 'null'] },
+        best_status: { type: 'string' }, channels: { type: 'object', additionalProperties: { type: 'object', properties: { status: { type: 'string' }, atoms: { type: 'array', items: ref('PriceAtom') } } } } } } } },
+    ToolResult: { type: 'object', required: ['tool_executed', 'status'], properties: { tool_executed: { type: 'string' },
+      status: { type: 'string', description: 'OK or a tool verdict, e.g. MATCH, ABOVE_RATE_CARD, BELOW_RATE_CARD, UNVERIFIED_RATE, TIER_UNVERIFIED, UNKNOWN_RATE, INDICATIVE_STALE, QUOTA_EXCEEDED.' },
+      key_info: { type: 'object' }, expected_usd: usd, billed_usd: usd, variance_usd: usd }, additionalProperties: true },
+  };
+  return { openapi: '3.1.0', info: { title: 'Etuki LLM pricing ledger & FinOps API', version: API_VERSION, 'x-data-version': f?.data_epoch ?? null,
+      description: 'All tools are available on every plan; plans set limits. Send a license key as Bearer token or X-Etuki-License. Errors use the Error schema; unknown prices are null, never 0.' },
+    servers: [{ url: SITE }], components: { securitySchemes: { license: { type: 'http', scheme: 'bearer' } }, schemas }, paths };
 }

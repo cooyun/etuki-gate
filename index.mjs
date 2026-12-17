@@ -12,13 +12,17 @@ import { resolveModel } from './ledger/resolve.mjs';
 import { indexEntry, radar } from './ledger/consolidate.mjs';
 import { planById } from './ledger/plans.mjs';
 import { leafHash, merkleRoot, verifyManifest } from './ledger/sign.mjs';
+import { readStdioIdentity } from './model-identity.mjs';
+import { analyzeSameModelCache } from './same-model-cache.mjs';
+import { selectRateCard } from './financial-meter.mjs';
 
 const BASE = (process.env.ETUKI_BASE || 'https://www.etuki.com').replace(/\/$/, '');
 const CACHE = process.env.ETUKI_LEDGER_CACHE || join(homedir(), '.etuki', 'ledger.json');
 const MAX_AGE_H = Number(process.env.ETUKI_LEDGER_MAX_AGE_HOURS || 6);
 const PIN = process.env.ETUKI_LEDGER_KEY_ID || null; // optional: pin the signing key id
 const here = dirname(fileURLToPath(import.meta.url));
-const pkg = JSON.parse(await readFile(join(here, 'package.json'), 'utf8'));
+let pkg = { version: '0.0.0-local' }; // the in-repo copy has no package.json; the npm package does
+try { pkg = JSON.parse(await readFile(join(here, 'package.json'), 'utf8')); } catch {}
 const err = (...a) => process.stderr.write(a.join(' ') + '\n');
 
 let ext = {};
@@ -28,6 +32,7 @@ try { ext.auditPromptCachePayload = (await import('./prompt-cache-surgeon.mjs'))
 async function getJson(path) { const r = await fetch(BASE + path, { headers: { 'user-agent': `etuki-finops-mcp/${pkg.version}` } }); if (!r.ok) throw new Error(`${path} HTTP ${r.status}`); return r.json(); }
 
 async function download() {
+  if (process.env.ETUKI_OFFLINE === '1') throw new Error('ETUKI_OFFLINE=1: ledger download disabled');
   const manifest = await getJson('/api/v1/ledger/pack');
   const meta = await getJson('/api/v1/ledger/pack/docs');
   const docs = [];
@@ -36,7 +41,12 @@ async function download() {
   const root = await merkleRoot(await Promise.all(docs.map(leafHash)));
   if (root !== manifest.root || docs.length !== manifest.count) throw new Error('LEDGER_ROOT_MISMATCH: downloaded documents do not match the published Merkle root');
   let signature = 'UNSIGNED';
-  if (manifest.signature) {
+  if (!manifest.signature) {
+    // The published ledger is always Ed25519-signed. An unsigned manifest means a proxy,
+    // mirror or tampered response: refuse it unless the user explicitly opts in.
+    if (process.env.ETUKI_ALLOW_UNSIGNED_LEDGER !== '1') throw new Error('LEDGER_UNSIGNED: manifest has no signature (set ETUKI_ALLOW_UNSIGNED_LEDGER=1 only for a trusted local mirror)');
+    process.stderr.write('[etuki-finops-mcp] WARNING: using an UNSIGNED ledger (ETUKI_ALLOW_UNSIGNED_LEDGER=1)\n');
+  } else {
     if (!(await verifyManifest(manifest))) throw new Error('LEDGER_SIGNATURE_INVALID');
     if (PIN && manifest.key_id !== PIN) throw new Error(`LEDGER_KEY_NOT_PINNED: ${manifest.key_id}`);
     signature = `Ed25519 ${manifest.key_id}`;
@@ -71,6 +81,12 @@ function ctx(s) {
 }
 
 const out = (m) => process.stdout.write(JSON.stringify(m) + '\n');
+const sendResult = (id, result, isError = false) => out({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], structuredContent: result, isError } });
+let snapshotCache = null;
+async function packagedSnapshot() {
+  if (!snapshotCache) { try { snapshotCache = JSON.parse(await readFile(join(here, 'data', 'official-ga-rate-cards.json'), 'utf8')); } catch { snapshotCache = { models: [] }; } }
+  return snapshotCache;
+}
 async function handle(msg) {
   const { id, method, params } = msg || {};
   if (id === undefined || id === null) return;
@@ -80,8 +96,21 @@ async function handle(msg) {
     if (method === 'ping') return out({ jsonrpc: '2.0', id, result: {} });
     if (method === 'tools/list') return out({ jsonrpc: '2.0', id, result: { tools: TOOL_DEFS } });
     if (method === 'tools/call') {
-      const s = await ledger();
-      const r = await callTool(params?.name, params?.arguments || {}, ctx(s));
+      const name = params?.name, args = params?.arguments || {};
+      // Model identity needs no prices: operator-configured, opt-in private read only (never from tool arguments).
+      if (name === 'get_model_identity') return sendResult(id, { ...(await readStdioIdentity(args, process.env)), computed_on: 'local' });
+      let s;
+      try { s = await ledger(); }
+      catch (e) {
+        // No signed ledger reachable (offline, first run without network): same-model cache math falls back to the
+        // packaged snapshot, labelled as such. Every other tool reports the missing ledger instead of guessing.
+        if (name !== 'analyze_same_model_cache') throw e;
+        const snap = await packagedSnapshot();
+        const r = analyzeSameModelCache({ ...args, channel: 'packaged-snapshot' }, selectRateCard(args.model, 'packaged-snapshot', null, snap));
+        return sendResult(id, { ...r, computed_on: 'local', ledger_epoch: null, ledger_signature: null,
+          rate_source_note: `Signed ledger unavailable (${String(e?.message || e).slice(0, 120)}). Rates from the packaged snapshot of ${snap?.last_synced_utc ?? 'unknown date'}: planning only, not live vendor prices.` }, false);
+      }
+      const r = await callTool(name, args, ctx(s));
       const result = { ...r, computed_on: 'local', ledger_epoch: s.pack.manifest.epoch, ledger_signature: s.pack.signature };
       return out({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }], structuredContent: result, isError: FAILED_STATUSES.has(r.status) } });
     }

@@ -113,7 +113,7 @@ export function qualityGate(models, { maxZeroPct = 0.5, maxMislabelPct = 1, maxN
       vendorCh++;
       const wrongVendor = ch !== `vendor:${d.vendor}`;
       const onlySecondary = (c.atoms || []).filter((a) => a.to == null).every((a) => (a.ev || []).every((e) => !/^vendor/.test(String(e.src || ''))));
-      if (wrongVendor || (onlySecondary && c.status !== 'SECONDARY_SINGLE' && c.status !== 'CORROBORATED_SECONDARY')) { mislabel++; if (samples.mislabel.length < 5) samples.mislabel.push(`${d.id} ${ch}`); }
+      if (wrongVendor || (onlySecondary && (c.status === 'VERIFIED' || c.status === 'AUTHORITATIVE_SINGLE'))) { mislabel++; if (samples.mislabel.length < 5) samples.mislabel.push(`${d.id} ${ch}`); }
     }
     for (const a of c.atoms || []) {
       if (a.to != null) continue; atoms++;
@@ -128,6 +128,21 @@ export function qualityGate(models, { maxZeroPct = 0.5, maxMislabelPct = 1, maxN
   if (metrics.mislabelled_vendor_pct > maxMislabelPct) problems.push(`${metrics.mislabelled_vendor_pct}% of vendor channels mislabelled (max ${maxMislabelPct}%)`);
   if (metrics.no_evidence_pct > maxNoEvidencePct) problems.push(`${metrics.no_evidence_pct}% of prices without source evidence (max ${maxNoEvidencePct}%)`);
   return { ok: !problems.length, metrics, problems, samples };
+}
+
+// State carried from earlier runs is held to today's rules: a "vendor:<x>" channel whose <x> is not the model's vendor
+// (resellers labelled by an older classifier) becomes "host:<x>", and current zero prices with no vendor evidence are
+// dropped (they meant "not listed"). History (atoms with a validity end) is kept untouched for the time machine.
+export function sanitizePrev(prev, vendor = prev?.vendor) {
+  if (!prev?.channels) return prev;
+  const channels = {};
+  for (const [k, ch] of Object.entries(prev.channels)) {
+    const m = /^vendor:(.+)$/.exec(k);
+    const key = m && m[1] !== vendor ? `host:${m[1]}` : k;
+    const atoms = (ch.atoms || []).filter((a) => a.to != null || FREE_ID.test(String(prev.id || '')) || !/^0(\.0+)?$/.test(String(a.usd)) || (a.ev || []).some((e) => /^vendor/.test(String(e.src || ''))));
+    if (channels[key]) channels[key] = { ...channels[key], atoms: [...channels[key].atoms, ...atoms] }; else channels[key] = { ...ch, atoms };
+  }
+  return { ...prev, channels };
 }
 
 export function consolidate(observations, previous = {}, now = new Date().toISOString()) {
@@ -152,8 +167,12 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
   const ids = new Set([...byModel.keys(), ...Object.keys(previous)]);
   for (const id of ids) {
     const recs = byModel.get(id) || [];
-    const prev = previous[id] || null;
-    const vendor = recs.find((r) => r.vendor)?.vendor || prev?.vendor || canonicalVendor(id.split('/')[0]);
+    // The vendor is the canonical id prefix (canonicalId already resolved it), so it does not depend on which source's
+    // record happens to come first and cannot flip between runs (a flip left last run's vendor:<old> channel mislabelled).
+    const prevRaw = previous[id] || null;
+    const vendor = (id.includes('/') ? id.split('/')[0] : null) || recs.find((r) => r.vendor)?.vendor || prevRaw?.vendor || canonicalVendor(id);
+    const prev = sanitizePrev(prevRaw, vendor);
+    for (const r of recs) { const m = /^vendor:(.+)$/.exec(r.channel || ''); if (m && m[1] !== vendor) r.channel = `host:${m[1]}`; }
     const nameOrder = ['vendor_page', 'vendor_api', 'router', 'dataset', 'benchmark'];
     const named = recs.filter((r) => r.name).sort((a, b) => nameOrder.indexOf(a.kind) - nameOrder.indexOf(b.kind));
     const ctxRec = recs.filter((r) => r.context_window).sort((a, b) => nameOrder.indexOf(a.kind) - nameOrder.indexOf(b.kind));
@@ -173,6 +192,8 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
     };
     const tiers = new Map();
     for (const r of recs) for (const d of r.dims || []) if (d.tier?.gt) tiers.set(`${r.source}|${d.tier.gt}`, { source: r.source, channel: r.channel, threshold: d.tier.gt });
+    // Boundaries the vendor states without published rates above them (prices above stay unverified).
+    for (const r of recs) for (const t of r.tier_thresholds_unpriced || []) tiers.set(`${r.source}|${t}`, { source: r.source, channel: r.channel, threshold: t, rates_published: false });
     doc.tier_evidence = [...tiers.values()];
     // ---- per channel quorum ----
     const channelIds = new Set([...recs.map((r) => r.channel).filter(Boolean), ...Object.keys(prev?.channels || {})]);
@@ -219,7 +240,7 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
       const prevCurrent = new Map(prevAtoms.filter((a) => a.to == null).map((a) => [keyOf(a), a]));
       for (const f of fresh) {
         const k = keyOf(f); const old = prevCurrent.get(k); prevCurrent.delete(k);
-        if (old && old.usd === f.usd) { atoms.push({ ...old, status: f.status, ev: f.ev.slice(0, 8) }); continue; }
+        if (old && old.usd === f.usd) { atoms.push({ ...old, status: f.status, ev: f.ev.slice(0, 8), ...(f.valid_until ? { valid_until: f.valid_until, promo_excerpt: f.promo_excerpt } : {}) }); continue; }
         if (old && old.usd !== f.usd) {
           const big = (() => { const a = parseRate(old.usd), b = parseRate(f.usd); return a > 0n && absBig(b - a) * 100n > a * 60n; })();
           if (big && !LEDGER_GRADE.has(f.status)) { // hold the previous value until an authoritative source confirms a >60 % move

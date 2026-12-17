@@ -1,10 +1,10 @@
-﻿{
+{
   "name": "etuki-finops",
   "version": "1.0.0",
-  "description": "Etuki AI FinOps & LLM Pricing Oracle — Compare 563+ models, lock 0.1x/0.025x prompt cache breakpoints, and audit AI bills.",
+  "description": "AI FinOps MCP on a signed LLM price ledger with per-field source evidence (vendor pricing pages first, public datasets as cross-checks): bill reconciliation, prompt-cache audit, long-context tiers and cost routing.",
   "mcpServers": {
     "etuki-finops": {
-      "httpUrl": ""
+      "httpUrl": "https://www.etuki.com/api/v1/mcp"
     }
   }
 }

@@ -14,7 +14,7 @@ const SPECIFIC = {
     next: o.pinpoints?.[0]?.fix ?? null }),
   reconcile_usage_receipt: (o) => ({
     headline: `${o.verdict || o.status}: billed ${money(o.billed_usd ?? o.actual_billed_usd)} vs ledger ${money(o.expected_usd)}`,
-    metrics: [m('Verdict', o.verdict || o.status, o.verdict === 'MATCH' ? 'good' : /ABOVE/.test(o.verdict || '') ? 'bad' : 'warn'), m('Variance', money(o.variance_usd)), m('Channel', o.channel), m('Evidence age', o.evidence_newest_at)],
+    metrics: [m('Verdict', o.verdict || o.status, o.verdict === 'MATCH' ? 'good' : /ABOVE/.test(o.verdict || '') ? 'bad' : 'warn'), m('Variance', o.verdict === 'UNVERIFIED_RATE' ? 'withheld: single-source rate' : money(o.variance_usd)), m('Channel', o.channel), m('Evidence age', o.evidence_newest_at)],
     next: o.explanation?.explained?.[0]?.hypotheses?.join(' + ') || null }),
   auto_route_task_by_quality_tier: (o) => ({
     headline: o.decision ? `Use ${o.decision.model} @ ${o.decision.channel} (${o.decision.variant}): save ${money(o.decision.saving_usd)} (${pct(o.decision.saving_pct)})` : o.status,

@@ -64,23 +64,28 @@ export function createLedgerMeter() {
     const u = normalize(args?.usage ?? args);
     const billed = money(args?.actual_billed_usd);
     let reason = !model ? 'MISSING_MODEL' : !u ? 'INVALID_USAGE' : !card?.doc ? 'UNKNOWN_RATE' : null;
-    let expected = null, expected30 = null, evidence = [];
+    let expected = null, expected30 = null, evidence = [], single = [];
     if (!reason) {
       // Price at the receipt's time when the ledger covers it, otherwise at today's rate card.
       let p = args.at ? priceUsage(card.doc, u.raw, { channel: card.channel, at: args.at }) : null;
       if (!p?.ok) p = priceUsage(card.doc, u.raw, { channel: card.channel });
       if (!p.ok) reason = (p.issues || []).find((i) => /RATE|CHANNEL|TIER/.test(i)) || 'UNKNOWN_RATE';
       else if (p.tier_unverified) reason = 'TIER_UNVERIFIED';
-      else { expected30 = p.expected30; expected = usd30(p.expected30); }
+      else { expected30 = p.expected30; expected = usd30(p.expected30); single = [...new Set(p.lines.filter((l) => l.status === 'SECONDARY_SINGLE').map((l) => l.dim))]; }
       evidence = [...new Set((card.doc.channels[card.channel]?.atoms || []).filter((a) => a.to == null).flatMap((a) => (a.ev || []).map((e) => e.src)))]
         .slice(0, 6).map((source) => ({ source, observed_at: card.verified_at }));
     }
-    const status = reason || (billed.invalid ? 'INVALID_BILLED_AMOUNT' : billed.value === null ? 'ESTIMATE_ONLY' : 'RECONCILED');
-    const variance = expected30 !== null && billed.n !== undefined ? usd30(billed.n - expected30) : null;
+    // A single secondary source can estimate, never reconcile (data commitment 'single-source-opt-in').
+    const gated = single.length > 0 && !args?.allow_single_source && billed.n !== undefined;
+    const status = reason || (billed.invalid ? 'INVALID_BILLED_AMOUNT' : billed.value === null ? 'ESTIMATE_ONLY' : gated ? 'UNVERIFIED_RATE' : 'RECONCILED');
+    const delta = !gated && expected30 !== null && billed.n !== undefined ? billed.n - expected30 : null;
+    const variance = delta === null ? null : usd30(delta);
+    const variance_status = delta === null ? status : delta === 0n ? 'MATCH' : delta > 0n ? 'ABOVE_RATE_CARD' : 'BELOW_RATE_CARD';
     return {
-      status, model_id: model || null, channel: card?.channel ?? null,
+      status, variance_status, model_id: model || null, channel: card?.channel ?? null,
       normalized_usage: u ? { uncached_input_tokens: out(u.n.input), cache_read_tokens: out(u.n.cache_read), cache_write_tokens: out(u.write),
         output_tokens: out(u.n.output), total_input_tokens: out(u.total), input_convention: u.separate ? 'exclusive' : 'inclusive' } : null,
+      single_source_dims: single,
       rate_source: { status: card?.doc?.channels?.[card.channel]?.status ?? 'unknown', channel: card?.channel ?? null, verified_at: card?.verified_at ?? null, evidence,
         ledger_url: card ? `https://www.etuki.com/api/v1/ledger/model/${card.doc.id}` : null },
       exact_usd: { expected, billed: billed.value, variance, modeled_cache_savings: null, modeled_cache_cost: null },

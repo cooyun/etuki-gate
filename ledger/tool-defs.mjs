@@ -1,7 +1,7 @@
 import { AUTO_ROUTE_DEF, ROUTER_TOOL_DEFS } from './router-tools.mjs';
 import { LEDGER_TOOL_DEFS, JOB_TOOL_DEF } from './ledger-tools.mjs';
 import { SUITE_DEFS, MERGED_TOOL_NAMES } from './suites.mjs';
-// The 13 Etuki MCP tools: names are stable; behaviour is backed by the collected ledger.
+// The Etuki MCP tools (count = TOOL_DEFS.length, the single source for every surface): names are stable; behaviour is backed by the collected ledger.
 const usageSchema = {
   type: 'object', additionalProperties: true,
   description: 'Provider usage counters exactly as returned (OpenAI, Anthropic, Gemini, Bedrock, Azure, OpenRouter, LiteLLM). Token counts may be strings for values above 2^53. Never include prompt text.',
@@ -61,11 +61,12 @@ export const TOOL_DEFS = [
     annotations: { title: 'Prefix cache TTL plan', ...ro },
     inputSchema: { type: 'object', additionalProperties: false, properties: { model: modelProp, channel: channelProp, prefix_tokens: { type: ['integer', 'string'] }, turns: { type: 'integer', default: 10 }, interval_seconds: { type: 'number', default: 60 }, request_offsets_seconds: { type: 'array', items: { type: 'number' } } } } },
   { name: 'reconcile_usage_receipt', title: 'Exact receipt reconciliation with variance explanation',
-    description: 'WHEN TO USE: Reconcile one receipt for any model and channel: exact decimal cost from the tiered ledger as in effect at the request time, verdict (MATCH, ABOVE/BELOW_RATE_CARD, TIER_UNVERIFIED, UNKNOWN_RATE, INDICATIVE_STALE), and when the amount differs, the billing interpretations that reproduce it exactly (TTL, inference geo, batch, service tier, uncounted cache discount, double counting, long-context tier, channel markup).',
+    description: 'WHEN TO USE: Reconcile one receipt for any model and channel: exact decimal cost from the tiered ledger as in effect at the request time, verdict (MATCH, ABOVE/BELOW_RATE_CARD, TIER_UNVERIFIED, UNKNOWN_RATE, INDICATIVE_STALE, UNVERIFIED_RATE when a rate rests on one secondary source), and when the amount differs, the billing interpretations that reproduce it exactly (TTL, inference geo, batch, service tier, uncounted cache discount, double counting, long-context tier, channel markup).',
     annotations: { title: 'Receipt reconciliation', ...ro },
     inputSchema: { type: 'object', additionalProperties: false, required: ['model'], properties: { model: modelProp, channel: channelProp, usage: usageSchema,
       prompt_tokens: { type: ['integer', 'string'] }, completion_tokens: { type: ['integer', 'string'] }, cached_tokens: { type: ['integer', 'string'] },
-      actual_billed_usd: { type: 'string' }, at: atProp, inference_geo: { type: 'string' }, batch: { type: 'boolean' }, service_tier: { type: 'string' }, tolerance_usd: { type: 'string' }, explain: { type: 'boolean' } } } },
+      actual_billed_usd: { type: 'string' }, at: atProp, inference_geo: { type: 'string' }, batch: { type: 'boolean' }, service_tier: { type: 'string' }, tolerance_usd: { type: 'string' }, explain: { type: 'boolean' },
+      allow_single_source: { type: 'boolean', description: 'Reconcile against rates backed by a single secondary source (default false: estimate only, verdict UNVERIFIED_RATE).' } } } },
   { name: 'optimize_prompt_cache_layout', title: 'Prompt layout and breakpoint plan',
     description: 'WHEN TO USE: Given static prefix, dynamic middle and output sizes plus request rate, compare layouts (volatile-first vs static-first with breakpoints) on the ledger, check minimum cacheable length, and return where to place breakpoints for the vendor\'s caching model.',
     annotations: { title: 'Prompt layout plan', ...ro },

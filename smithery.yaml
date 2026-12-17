@@ -4,4 +4,4 @@ startCommand:
     type: object
     properties: {}
   commandFunction: |-
-    (config) => ({ command: 'node', args: ['etuki-finops-mcp/index.mjs'] })
+    (config) => ({ command: 'node', args: ['index.mjs'] })

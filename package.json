@@ -1,7 +1,7 @@
 {
   "name": "etuki-finops-mcp",
   "version": "1.0.3",
-  "description": "MCP server on a signed, vendor-sourced LLM price ledger (5,000+ models): exact bill reconciliation, prompt-cache audit, long-context tiers, cost routing. Runs locally.",
+  "description": "AI FinOps MCP on a signed LLM price ledger with per-field source evidence (vendor pricing pages first, public datasets as cross-checks): bill reconciliation, prompt-cache audit, long-context tiers and cost routing. Runs locally.",
   "type": "module",
   "main": "index.mjs",
   "bin": {

@@ -5,7 +5,7 @@ inputs:
   model:
     description: 'Model ID to evaluate'
     required: false
-    default: 'anthropic-claude-3-7-sonnet'
+    default: 'anthropic/claude-sonnet-5.5'
   in_tokens:
     description: 'Input tokens'
     required: false

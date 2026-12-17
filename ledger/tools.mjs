@@ -86,7 +86,7 @@ H.reconcile_usage_receipt = async (a, ctx) => {
   const lim = atAllowed(ctx, a.at); if (lim) return base('reconcile_usage_receipt', ctx, { status: lim });
   const r = await ctx.getModel(a.model);
   if (!r.doc) return notFound('reconcile_usage_receipt', ctx, a.model, r);
-  const opts = { channel: a.channel || 'auto', at: a.at, geo: a.inference_geo, batch: !!a.batch, svc: a.service_tier, tolerance_usd: a.tolerance_usd, explain: !!a.explain, now: ctx.now, max_depth: ctx.plan?.limits?.explain_depth ?? 2 };
+  const opts = { channel: a.channel || 'auto', at: a.at, geo: a.inference_geo, batch: !!a.batch, svc: a.service_tier, tolerance_usd: a.tolerance_usd, explain: !!a.explain, now: ctx.now, max_depth: ctx.plan?.limits?.explain_depth ?? 2, allow_single_source: a.allow_single_source === true };
   const usage = usageFromArgs(a);
   const rec = reconcile(r.doc, usage, a.actual_billed_usd, opts);
   const out = base('reconcile_usage_receipt', ctx, { status: rec.verdict, resolution: resolutionOut(r), ...rec });
