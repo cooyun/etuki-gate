@@ -21,7 +21,7 @@ export function llmsTxt(f, { full = false, brief = null } = {}) {
     `- Models: ${SITE}/models`,
     `- Methodology: ${SITE}/methodology`,
     `- Measured network (real billed vs list price, model substitution, cache hits from opt-in meters): ${SITE}/network (JSON ${SITE}/api/v1/network)`,
-    `- Channel probes (tokenizer fingerprint: does a router serve the model family it names; signed daily runs): ${SITE}/probes (JSON ${SITE}/api/v1/probes)`,
+    `- Channel probes (tokenizer fingerprint: does a router serve the model family it names; prompt-cache pass-through; hidden tokens per request; signed daily runs): ${SITE}/probes (JSON ${SITE}/api/v1/probes)`,
     '- Local per-request meter: `npx -y etuki-saver proxy`, then `npx etuki-saver report`',
     '',
     `## MCP tools (${TOOL_DEFS.length}, available on every plan)`,
