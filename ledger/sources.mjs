@@ -516,7 +516,8 @@ export function parseVendorPricingHtml(vendor, html) {
   // Prices stated only in prose ("Command R 03-2024 pricing is $0.50/1M tokens for input and $1.50/1M tokens for
   // output"; Cohere lists older models this way): used only for models no table on the page priced.
   for (const m of text.matchAll(/([A-Za-z][\w.+\- ]{2,48}?)\s+pricing\s+is\s+\$\s*([0-9]+(?:\.[0-9]+)?)\s*\/\s*1M\s+tokens\s+for\s+input\s+and\s+\$\s*([0-9]+(?:\.[0-9]+)?)\s*\/\s*1M\s+tokens\s+for\s+output/gi)) {
-    const label = m[1].replace(/^(?:and|the|for|while|existing customers:?)\s+/i, '').trim();
+    // "Command R+" is a different model from "Command R": keep the plus as a word so the ids do not collide.
+    const label = m[1].replace(/^(?:and|the|for|while|existing customers:?)\s+/i, '').replace(/\+/g, ' plus ').replace(/\s+/g, ' ').trim();
     const r = rec(label); if (!r || r.dims.length) continue;
     add(label, { dim: 'input', ttl: null }, [{ usd: perMToPerM(m[2]), tier: null }], { batch: false, svc: 'standard' }, null);
     add(label, { dim: 'output', ttl: null }, [{ usd: perMToPerM(m[3]), tier: null }], { batch: false, svc: 'standard' }, null);
