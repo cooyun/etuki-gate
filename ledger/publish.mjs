@@ -43,7 +43,7 @@ export const searchRow = (e) => [e.id, e.name, e.vendor, e.st, e.h?.input ?? nul
  * Returns { docs: [{key, body, sha256}], summary }.
  */
 export async function buildDocs(consolidated, { prevChanges = [], now = new Date().toISOString(), signingJwk = null, dualNode = {}, briefHistory = [], briefIndex = [] } = {}) {
-  const { models, changes, discrepancies, health } = consolidated;
+  const { models, changes, discrepancies, health, notices = [] } = consolidated;
   const ids = Object.keys(models).sort();
   const index = ids.map((id) => indexEntry(models[id]));
   const radar = buildRadar(models, now, 45);
@@ -93,6 +93,7 @@ export async function buildDocs(consolidated, { prevChanges = [], now = new Date
     { key: 'facts', value: facts },
     { key: 'radar', value: radar },
     { key: 'free:models', value: freeModels(models, now) },
+    { key: 'notices:vendor', value: notices.slice(0, 200) },
     { key: 'changes:recent', value: allChanges },
     { key: 'discrepancies', value: discrepancies.slice(0, 1000) },
     { key: `brief:${date}`, value: brief },

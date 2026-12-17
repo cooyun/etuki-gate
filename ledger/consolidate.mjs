@@ -191,6 +191,13 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
       first_seen, sources: [...new Set(recs.map((r) => r.source))].sort(),
       min_cacheable_tokens: minCache.get(id) || prev?.min_cacheable_tokens || null,
       tier_evidence: [], channels: {}, updated_at: now,
+      // Vendor free tier: from this run's vendor page; carried forward (with its last confirmation) only when that page failed.
+      ...(() => {
+        const ft = recs.find((r) => r.free_tier && r.kind === 'vendor_page');
+        if (ft) return { vendor_free_tier: { ...ft.free_tier, source: ft.source, url: ft.url, confirmed_at: ft.at } };
+        const pv = prev?.vendor_free_tier;
+        return pv && failedSources.has(pv.source) ? { vendor_free_tier: { ...pv, carried_forward: 'SOURCE_OUTAGE' } } : {};
+      })(),
       ...((recs.find((r) => r.expiration_date && !isFreeChannel(r.channel))?.expiration_date || prev?.expiration_date) ? { expiration_date: recs.find((r) => r.expiration_date && !isFreeChannel(r.channel))?.expiration_date || prev.expiration_date } : {}),
     };
     const tiers = new Map();
@@ -276,7 +283,9 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
     if (!Object.keys(doc.channels).length && !recs.some((r) => r.discovery) && !prev) continue;
     models[id] = doc;
   }
-  return { models, changes, discrepancies, health };
+  // Dated vendor announcements from healthy vendor pages, with their source (never applied to prices).
+  const notices = observations.filter((o) => o.ok && o.kind === 'vendor_page').flatMap((o) => (o.vendor_notices || []).map((n) => ({ ...n, url: o.final_url || o.url, seen_at: o.retrieved_at })));
+  return { models, changes, discrepancies, health, notices };
 }
 
 function dedupeHistory(atoms) {
@@ -356,6 +365,11 @@ export function facts(models, health, { now, tools = [], dualNode = {} } = {}) {
 // ---------- free models ----------
 const ZERO = /^0(\.0+)?$/;
 const OR_BASE = 'https://openrouter.ai/api/v1';
+/** How to call a vendor's own free tier (OpenAI-compatible base URL where the vendor offers one). */
+const VENDOR_FREE_CALL = {
+  google: { provider: 'Google AI Studio', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai', needs_key: 'Gemini API key from https://aistudio.google.com/api-keys (free, no billing)',
+    limits: 'https://ai.google.dev/gemini-api/docs/rate-limits' },
+};
 /** How to call a free model on a channel: base URL + model id for routers, the source page otherwise. */
 function callOf(doc, ch, srcUrl) {
   if (ch.startsWith('router:openrouter')) {
@@ -390,7 +404,15 @@ export function freeModels(models, now, { endedDays = 30 } = {}) {
     }
     active.push(row);
   }
+  for (const d of Object.values(models || {})) {
+    const ft = d.vendor_free_tier; if (!ft) continue;
+    const call = VENDOR_FREE_CALL[d.vendor] || { provider: d.vendor, base_url: null, needs_key: null, limits: null };
+    active.push({ id: d.id, name: d.name, vendor: d.vendor, channel: `vendor:${d.vendor}`, kind: 'vendor_free_tier', context_window: d.context_window ?? null,
+      free_since: null, last_confirmed_at: ft.confirmed_at || null, valid_until: null, model_retires_at: d.expiration_date ?? null,
+      used_to_improve_products: ft.used_to_improve_products ?? null, carried_forward: ft.carried_forward || null,
+      call: { provider: call.provider, base_url: call.base_url, model: d.id.split('/').slice(1).join('/'), page: ft.url || null, needs_key: call.needs_key, limits: call.limits } });
+  }
   const byNew = (a, b) => String(b.free_since || '').localeCompare(String(a.free_since || '')) || a.id.localeCompare(b.id);
   return { generated_at: now, active: active.sort(byNew), ended: ended.sort((a, b) => String(b.ended_at).localeCompare(String(a.ended_at))),
-    note: 'Free per the listing source at the time shown. Free variants usually carry provider rate limits and can be withdrawn without notice.' };
+    note: 'Free per the listing source at the time shown. Free variants and vendor free tiers carry provider rate limits, may use your content to improve the provider’s products (see used_to_improve_products) and can be withdrawn without notice.' };
 }

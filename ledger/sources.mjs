@@ -456,6 +456,18 @@ export function parseVendorPricingHtml(vendor, html) {
     if (modelLabelOk(t.heading, vendor)) {
       const paidCol = header.findIndex((h, i) => i > 0 && /paid|standard|price|cost/i.test(h) && !/free/i.test(h));
       const col = paidCol > 0 ? paidCol : width - 1;
+      // Vendor free tier (e.g. Google AI Studio "Free Tier" column): recorded as a fact about the model, never as $0
+      // prices on the paid channel. Only the standard pane counts; "Not available" means no free tier.
+      const freeCol = header.findIndex((h, i) => i > 0 && /free/i.test(h) && !/paid/i.test(h));
+      if (freeCol > 0 && freeCol !== col && !tableMod.batch && tableMod.svc === 'standard') {
+        const cellOf = (re) => body.find((r) => re.test(r[0]?.text || ''))?.[freeCol]?.text || '';
+        const isFree = (x) => /free of charge|\bfree\b|\$\s*0(\.0+)?(?![0-9.])/i.test(x) && !/not available/i.test(x);
+        const r = rec(t.heading);
+        if (r && isFree(cellOf(/^input/i)) && isFree(cellOf(/^output/i))) {
+          const used = cellOf(/used to improve/i);
+          r.free_tier = { input: true, output: true, used_to_improve_products: /\byes\b/i.test(used) ? true : /\bno\b/i.test(used) ? false : null, label: header[freeCol] };
+        }
+      }
       for (const r of body) {
         const d = dimFromLabel(r[0]?.text);
         if (d && r[col]) {
@@ -493,11 +505,30 @@ export function parseVendorPricingHtml(vendor, html) {
     const thr = String(Number(shortUpTo[1].replace(/,/g, '')) * (shortUpTo[2] ? 1000 : 1));
     for (const r of records.values()) if (r.dims.some((a) => a.dim === 'input') && !r.dims.some((a) => a.tier)) r.tier_thresholds_unpriced = [thr];
   }
+  const vendor_notices = noticesFrom(text, vendor);
   const geo = [...text.matchAll(/inference_geo:?\s*["“]?(\w+)["”]?\s*applies a\s*([0-9.]+)\s*x/gi)].map((g) => ({ geo: g[1].toLowerCase(), mult: g[2], excerpt: text.slice(Math.max(0, g.index - 120), g.index + 160) }));
-  return { records: [...records.values()].filter((r) => r.dims.length), vendor_multipliers: geo };
+  return { records: [...records.values()].filter((r) => r.dims.length || r.free_tier), vendor_multipliers: geo, vendor_notices };
 }
 
 const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+/**
+ * Dated pricing announcements on a vendor page ("Starting January 12, 2027, cache writes on all Gemini 4 models cost
+ * 1.25x ..."): the effective date and the sentence, verbatim. Shown as announced changes; never applied to prices.
+ */
+export function noticesFrom(text, vendor) {
+  const out = [], seen = new Set();
+  const re = /\b(starting|effective|beginning|from|as of)\s+(?:on\s+)?(january|february|march|april|may|june|july|august|september|october|november|december)\s+(\d{1,2}),\s*(\d{4})\s*,?\s*((?:[^.]|\.(?=\d)){12,280}\.)/gi;
+  for (const m of String(text || '').matchAll(re)) {
+    const mon = MONTHS.indexOf(m[2].toLowerCase()); if (mon < 0) continue;
+    const sentence = `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2][0].toUpperCase()}${m[2].slice(1).toLowerCase()} ${m[3]}, ${m[4]}, ${m[5].trim()}`.replace(/\s+/g, ' ');
+    if (!/(\$|price|pricing|cost|rate|billed|charge|discount|free|\d(\.\d+)?\s*[x×])/i.test(sentence)) continue;
+    const effective_date = new Date(Date.UTC(Number(m[4]), mon, Number(m[3]))).toISOString().slice(0, 10);
+    const key = `${effective_date}|${sentence}`; if (seen.has(key)) continue; seen.add(key);
+    out.push({ vendor, effective_date, text: sentence.slice(0, 300) });
+  }
+  return out;
+}
+
 /** "Promotional <Tier> pricing for <A> and <B> ends <Month D, YYYY> (Pacific time)" -> [{ svc, models, valid_until }]. */
 export function promotionsFrom(text, vendor = 'openai') {
   const out = [];
@@ -626,7 +657,7 @@ export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = (
     if (spec.id === 'artificialanalysis') headers['x-api-key'] = env[spec.env];
     let res = await fetchText(fetchImpl, url, headers);
     if (!res.ok) return { ...base, error: `HTTP_${res.status}` };
-    let records = [], extra = {};
+    let records = [], extra = {}, vendorNotices = [];
     if (spec.kind === 'vendor_page' && spec.crawl === 'llms_index') {
       // Index of per-model Markdown pages; each page carries its own price table. Fetched sequentially, capped.
       const links = [...new Set([...res.text.matchAll(/\]\((\/llms\/models\/[a-z0-9.-]+\/llms\.txt)\)/g)].map((m) => m[1]))].slice(0, 120);
@@ -660,6 +691,7 @@ export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = (
         if (md?.ok && md.text.length > 200) { const p2 = parse(markdownToHtml(md.text)); if (!empty(p2)) { parsed = p2; res = { ...md, text: md.text }; extra.markdown_fallback = mdUrl; } }
       }
       records = parsed.records || []; extra.min_cacheable = parsed.min || []; extra.vendor_multipliers = parsed.vendor_multipliers || [];
+      vendorNotices = parsed.vendor_notices || []; // kept out of extract_sha256 so the dual-node comparison is unchanged
       if (empty(parsed)) extra.diagnostic = { bytes: res.text.length, title: (/<title[^>]*>([^<]{0,120})/i.exec(res.text) || [])[1] || null, tables: (res.text.match(/<table/gi) || []).length };
     } else {
       const json = JSON.parse(res.text);
@@ -669,7 +701,7 @@ export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = (
     const sha256 = await sha256Hex(res.text);
     const extract_sha256 = await sha256Hex(stableStringify({ records: records.map((r) => [r.model_id, r.channel, r.dims]), extra }));
     const ok = records.length > 0 || (extra.min_cacheable?.length > 0);
-    return { ...base, ok, error: ok ? null : `NO_RECORDS_EXTRACTED${extra.diagnostic ? ` (${extra.diagnostic.bytes} bytes, ${extra.diagnostic.tables} tables, title: ${extra.diagnostic.title})` : ''}`, final_url: res.url, bytes: res.text.length, sha256, extract_sha256, records, ...extra };
+    return { ...base, vendor_notices: vendorNotices, ok, error: ok ? null : `NO_RECORDS_EXTRACTED${extra.diagnostic ? ` (${extra.diagnostic.bytes} bytes, ${extra.diagnostic.tables} tables, title: ${extra.diagnostic.title})` : ''}`, final_url: res.url, bytes: res.text.length, sha256, extract_sha256, records, ...extra };
   } catch (e) {
     return { ...base, error: String(e?.name === 'AbortError' ? 'TIMEOUT' : e?.message || e).slice(0, 200) };
   }
