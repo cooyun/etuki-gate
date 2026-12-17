@@ -102,7 +102,9 @@ export function selectChannel(doc, channel) {
   const vendorCh = `vendor:${doc?.vendor}`;
   if (chans[vendorCh]) return vendorCh;
   const rank = { VERIFIED: 0, AUTHORITATIVE_SINGLE: 1, CORROBORATED_SECONDARY: 2, SECONDARY_SINGLE: 3, NEEDS_REVIEW: 8, CONFLICT: 9 };
-  return Object.keys(chans).sort((a, b) => (rank[chans[a].status] ?? 5) - (rank[chans[b].status] ?? 5) || a.localeCompare(b))[0] || null;
+  // Free variants ($0, rate-limited) are never picked automatically for a paid workload; ask for them by name.
+  const free = (c) => (/-free$/.test(c) ? 1 : 0);
+  return Object.keys(chans).sort((a, b) => free(a) - free(b) || (rank[chans[a].status] ?? 5) - (rank[chans[b].status] ?? 5) || a.localeCompare(b))[0] || null;
 }
 
 function candidates(atoms, dim, want, atMs) {

@@ -83,6 +83,12 @@ export function regionOf(rawId, channel, hasGlobalSibling = false) {
 const globalSiblings = (ids) => new Set(ids.map((x) => String(x).toLowerCase().split('/').pop()).filter((t) => t.startsWith('global.')).map((t) => t.slice(7)));
 const bareTail = (x) => String(x).toLowerCase().split('/').pop().replace(/^(?:us|eu|apac|jp|au|ca|us-gov)\./, '');
 
+const endOfDate = (v) => {
+  const s = String(v || '');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) { const t = Date.parse(`${s}T00:00:00Z`); return Number.isFinite(t) ? new Date(t + 86400e3).toISOString() : null; }
+  const t = Date.parse(s); return Number.isFinite(t) ? new Date(t).toISOString() : null;
+};
+
 export function parseOpenRouter(json) {
   const out = [];
   for (const m of json?.data || []) {
@@ -97,7 +103,10 @@ export function parseOpenRouter(json) {
     out.push({ raw_id: m.id, vendor, model_id: canonicalId(m.id.replace(/:(batch|free|thinking|extended|beta)$/, ''), vendor), name: m.name || null,
       channel: mods.free ? 'router:openrouter-free' : 'router:openrouter', context_window: countStr(m.context_length),
       max_output: countStr(m.top_provider?.max_completion_tokens), release_date: isoDate(m.created),
-      modalities: { input: m.architecture?.input_modalities || null, output: m.architecture?.output_modalities || null }, dims, passthrough: true });
+      modalities: { input: m.architecture?.input_modalities || null, output: m.architecture?.output_modalities || null }, dims, passthrough: true,
+      ...(m.expiration_date ? { expiration_date: String(m.expiration_date) } : {}) });
+    // A free variant with a published expiration stops being priced at $0 after it (end of that day UTC for a date).
+    if (mods.free && m.expiration_date) { const v = endOfDate(m.expiration_date); if (v) for (const d of dims) d.valid_until = v; }
   }
   return out;
 }

@@ -95,8 +95,10 @@ export function cleanName(name, vendor) {
 // "Unknown is null, never $0": a zero rate counts only when the vendor's own page/API publishes it or the model id is an
 // explicit free variant (":free", "-free"). Secondary datasets often write 0 for "not listed".
 export const FREE_ID = /(?::|-)free$/i;
+/** Free-variant channels (e.g. router:openrouter-free): $0 is their real price, but they are never a default channel. */
+export const isFreeChannel = (ch) => /-free$/.test(String(ch || ''));
 export function zeroPolicy(r, kind) {
-  const trusted = kind === 'vendor_page' || kind === 'vendor_api' || FREE_ID.test(String(r.model_id || ''));
+  const trusted = kind === 'vendor_page' || kind === 'vendor_api' || FREE_ID.test(String(r.model_id || '')) || FREE_ID.test(String(r.raw_id || '')) || isFreeChannel(r.channel);
   return (r.dims || []).filter((d) => trusted || !(d.usd !== null && /^0(\.0+)?$/.test(String(d.usd))));
 }
 
@@ -117,7 +119,7 @@ export function qualityGate(models, { maxZeroPct = 0.5, maxMislabelPct = 1, maxN
     }
     for (const a of c.atoms || []) {
       if (a.to != null) continue; atoms++;
-      if (/^0(\.0+)?$/.test(String(a.usd)) && !FREE_ID.test(d.id) && !(a.ev || []).some((e) => /^vendor/.test(String(e.src || '')))) { zeros++; if (samples.zeros.length < 5) samples.zeros.push(`${d.id} ${ch} ${a.dim}`); }
+      if (/^0(\.0+)?$/.test(String(a.usd)) && !FREE_ID.test(d.id) && !isFreeChannel(ch) && !(a.ev || []).some((e) => /^vendor/.test(String(e.src || '')))) { zeros++; if (samples.zeros.length < 5) samples.zeros.push(`${d.id} ${ch} ${a.dim}`); }
       if (!(a.ev || []).some((e) => e.url && e.at)) { noEv++; if (samples.no_evidence.length < 5) samples.no_evidence.push(`${d.id} ${ch} ${a.dim}`); }
     }
   }
@@ -139,7 +141,7 @@ export function sanitizePrev(prev, vendor = prev?.vendor) {
   for (const [k, ch] of Object.entries(prev.channels)) {
     const m = /^vendor:(.+)$/.exec(k);
     const key = m && m[1] !== vendor ? `host:${m[1]}` : k;
-    const atoms = (ch.atoms || []).filter((a) => a.to != null || FREE_ID.test(String(prev.id || '')) || !/^0(\.0+)?$/.test(String(a.usd)) || (a.ev || []).some((e) => /^vendor/.test(String(e.src || ''))));
+    const atoms = (ch.atoms || []).filter((a) => a.to != null || FREE_ID.test(String(prev.id || '')) || isFreeChannel(k) || !/^0(\.0+)?$/.test(String(a.usd)) || (a.ev || []).some((e) => /^vendor/.test(String(e.src || ''))));
     if (channels[key]) channels[key] = { ...channels[key], atoms: [...channels[key].atoms, ...atoms] }; else channels[key] = { ...ch, atoms };
   }
   return { ...prev, channels };
@@ -189,6 +191,7 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
       first_seen, sources: [...new Set(recs.map((r) => r.source))].sort(),
       min_cacheable_tokens: minCache.get(id) || prev?.min_cacheable_tokens || null,
       tier_evidence: [], channels: {}, updated_at: now,
+      ...((recs.find((r) => r.expiration_date && !isFreeChannel(r.channel))?.expiration_date || prev?.expiration_date) ? { expiration_date: recs.find((r) => r.expiration_date && !isFreeChannel(r.channel))?.expiration_date || prev.expiration_date } : {}),
     };
     const tiers = new Map();
     for (const r of recs) for (const d of r.dims || []) if (d.tier?.gt) tiers.set(`${r.source}|${d.tier.gt}`, { source: r.source, channel: r.channel, threshold: d.tier.gt });
@@ -285,7 +288,8 @@ function dedupeHistory(atoms) {
 // ---------- derived documents ----------
 export function headline(doc) {
   const chs = Object.keys(doc.channels || {});
-  const pref = [`vendor:${doc.vendor}`, ...chs.filter((c) => LEDGER_GRADE.has(doc.channels[c].status)), ...chs];
+  const paid = chs.filter((c) => !isFreeChannel(c));
+  const pref = [`vendor:${doc.vendor}`, ...paid.filter((c) => LEDGER_GRADE.has(doc.channels[c].status)), ...paid];
   const ch = pref.find((c) => doc.channels[c]);
   if (!ch) return { ch: null, h: null, tiered: false };
   const cur = (doc.channels[ch].atoms || []).filter((a) => a.to == null && !a.mod?.batch && (a.mod?.geo || 'global') === 'global' && (a.mod?.svc || 'standard') === 'standard' && !['REJECTED', 'CONFLICT', 'NEEDS_REVIEW'].includes(a.status));
@@ -342,9 +346,51 @@ export function facts(models, health, { now, tools = [], dualNode = {} } = {}) {
   const vendors = new Set(docs.map((d) => d.vendor)); const channels = new Set(docs.flatMap((d) => Object.keys(d.channels || {})));
   let atomsCurrent = 0, atomsHistory = 0, tiered = 0;
   for (const d of docs) { let t = false; for (const c of Object.values(d.channels || {})) for (const a of c.atoms || []) { if (a.to == null) atomsCurrent++; else atomsHistory++; if (a.tier?.gt || a.tier?.lte) t = true; } if (t) tiered++; }
-  const ledgerGrade = docs.filter((d) => Object.values(d.channels || {}).some((c) => LEDGER_GRADE.has(c.status))).length;
+  const ledgerGrade = docs.filter((d) => Object.entries(d.channels || {}).some(([k, c]) => !isFreeChannel(k) && LEDGER_GRADE.has(c.status))).length;
   return { generated_at: now, data_epoch: now, models_total: docs.length, models_ledger_grade: ledgerGrade, models_by_status: byStatus,
     models_with_tiers: tiered, vendors: vendors.size, channels: channels.size, atoms_current: atomsCurrent, atoms_history: atomsHistory,
     sources: health.filter((h) => h.error !== 'NOT_CONFIGURED').map((h) => ({ ...h, dual_node: dualNode[h.source] || 'SINGLE_NODE' })), sources_ok: health.filter((h) => h.ok).length, sources_total: health.filter((h) => h.error !== 'NOT_CONFIGURED').length, sources_not_configured: health.filter((h) => h.error === 'NOT_CONFIGURED').map((h) => h.source),
     tools_count: tools.length, tool_names: tools };
+}
+
+// ---------- free models ----------
+const ZERO = /^0(\.0+)?$/;
+const OR_BASE = 'https://openrouter.ai/api/v1';
+/** How to call a free model on a channel: base URL + model id for routers, the source page otherwise. */
+function callOf(doc, ch, srcUrl) {
+  if (ch.startsWith('router:openrouter')) {
+    const free = isFreeChannel(ch);
+    const id = (doc.aliases || []).find((a) => (free ? FREE_ID.test(a) : !FREE_ID.test(a)) && a.includes('/') && !a.includes(' ')) || `${doc.id}${free ? ':free' : ''}`;
+    return { provider: 'OpenRouter', base_url: OR_BASE, model: id, page: `https://openrouter.ai/${id}`, needs_key: 'OpenRouter API key (free account)' };
+  }
+  return { provider: ch.split(':')[1] || ch, base_url: null, model: doc.id, page: srcUrl || null, needs_key: null };
+}
+
+/**
+ * Models that can be called for $0 per token right now (input and output both 0 on a current, non-conflicted channel),
+ * plus free variants that dropped out of the latest collection within `endedDays`.
+ */
+export function freeModels(models, now, { endedDays = 30 } = {}) {
+  const nowMs = Date.parse(now), active = [], ended = [];
+  for (const d of Object.values(models || {})) for (const [ch, c] of Object.entries(d.channels || {})) {
+    const cur = (c.atoms || []).filter((a) => a.to == null && !a.mod?.batch && (a.mod?.svc || 'standard') === 'standard' && !['CONFLICT', 'REJECTED', 'NEEDS_REVIEW'].includes(a.status));
+    const inp = cur.find((a) => a.dim === 'input' && !a.tier?.gt), out = cur.find((a) => a.dim === 'output' && !a.tier?.gt);
+    if (!inp || !out || !ZERO.test(String(inp.usd)) || !ZERO.test(String(out.usd))) continue;
+    if (!isFreeChannel(ch) && !FREE_ID.test(d.id) && !cur.some((a) => (a.ev || []).some((e) => /^vendor|^openrouter/.test(String(e.src || ''))))) continue; // only free per its own source
+    const ev = cur.flatMap((a) => a.ev || []).filter((e) => !e.disagrees);
+    const lastAt = ev.map((e) => e.at).filter(Boolean).sort().pop() || c.retrieved_at || null;
+    const until = [inp.valid_until, out.valid_until].filter(Boolean).sort()[0] || null;
+    const row = { id: d.id, name: d.name, vendor: d.vendor, channel: ch, context_window: d.context_window ?? null,
+      free_since: [inp.from, out.from].filter(Boolean).sort()[0] || null, last_confirmed_at: lastAt,
+      valid_until: until, model_retires_at: d.expiration_date ?? null, call: callOf(d, ch, ev.find((e) => e.url)?.url) };
+    if (until && Date.parse(until) <= nowMs) { ended.push({ ...row, ended_at: until, reason: 'EXPIRED' }); continue; }
+    if (c.carried_forward) {
+      if (lastAt && nowMs - Date.parse(lastAt) <= endedDays * 86400e3) ended.push({ ...row, ended_at: lastAt, reason: c.carried_forward });
+      continue;
+    }
+    active.push(row);
+  }
+  const byNew = (a, b) => String(b.free_since || '').localeCompare(String(a.free_since || '')) || a.id.localeCompare(b.id);
+  return { generated_at: now, active: active.sort(byNew), ended: ended.sort((a, b) => String(b.ended_at).localeCompare(String(a.ended_at))),
+    note: 'Free per the listing source at the time shown. Free variants usually carry provider rate limits and can be withdrawn without notice.' };
 }
