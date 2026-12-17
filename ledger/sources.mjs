@@ -226,6 +226,11 @@ const textOf = (html) => decode(html.replace(/<(script|style|svg|noscript|templa
 const firstLine = (s) => String(s || '').split('\n').map((x) => x.trim()).find(Boolean) || '';
 const cleanHeading = (h) => firstLine(textOf(h)).replace(/\s*(link|#|¶)$/i, '').trim();
 const SVC_WORDS = /^(standard|batch|flex|priority|fast|ultrafast|scale|off-?peak|peak)$/i;
+// Pane ids such as "long", "long-context", "radix-:r1:-content-long".
+const CTX_PANE = /^(?:[^"]*?-(?:content|panel|pane)-)?(short|long)(?:[-_ ]?context)?$/i;
+// "Use Short for up to 272,000 input tokens. Above that, use Long ..."
+const SHORT_UP_TO = /use\s+short\s+(?:pricing\s+|rates\s+)?for\s+(?:prompts\s+)?up\s+to\s+([0-9][0-9,]*)\s*(k)?\s*(?:input\s+)?tokens/i;
+const shortBoundary = (text) => { const m = SHORT_UP_TO.exec(text); return m ? String(Number(m[1].replace(/,/g, '')) * (m[2] ? 1000 : 1)) : null; };
 
 /**
  * Convert Markdown / Markdoc (docs sites that publish page.md) into minimal HTML: headings, pipe tables,
@@ -281,6 +286,16 @@ export function extractTables(html) {
       const v = (mm[1] || mm[2] || '').toLowerCase();
       if (SVC_WORDS.test(v) && mm.index > at && !far.slice(mm.index).includes('</table>')) { at = mm.index; tab = v; } // marker must belong to this table's pane
     }
+    // Context-length pane (Short / Long): the nearest pane marker before the table, never a tab trigger button.
+    let ctx = null, cat = -1;
+    for (const mm of far.matchAll(/(?:data-value|data-state|data-tab|data-context|aria-label|value|id)="([^"<>]{0,80})"|(?:"|&quot;)(?:context|contextLength|length|ctx|window)(?:"|&quot;):\[0,(?:"|&quot;)(short|long)(?:"|&quot;)/gi)) {
+      const v = CTX_PANE.exec(mm[1] ?? mm[2] ?? '')?.[1]?.toLowerCase();
+      if (!v || mm.index <= cat || far.slice(mm.index).includes('</table>')) continue;
+      const lt = far.lastIndexOf('<', mm.index), tagEnd = far.indexOf('>', mm.index);
+      const tag = far.slice(lt, tagEnd < 0 ? undefined : tagEnd + 1);
+      if (mm[1] !== undefined && (/^<(button|a|li|option|h[1-6]|section)\b/i.test(tag) || /role="tab"|aria-selected=|aria-controls=/i.test(tag))) continue;
+      cat = mm.index; ctx = v;
+    }
     const context = textOf(near.slice(-1500)).replace(/\n/g, ' ');
     const grid = []; const pending = [];
     for (const r of m[0].matchAll(/<tr[\s\S]*?<\/tr>/gi)) {
@@ -298,7 +313,7 @@ export function extractTables(html) {
       }
       grid.push(Array.from({ length: row.length }, (_, i) => row[i] || { text: '', head: false }));
     }
-    tables.push({ heading: heads[heads.length - 1] || '', headings: heads.slice(-3), context, tab, rows: grid });
+    tables.push({ heading: heads[heads.length - 1] || '', headings: heads.slice(-3), context, tab, ctx, rows: grid });
   }
   return tables;
 }
@@ -403,8 +418,11 @@ export function parseVendorPricingHtml(vendor, html) {
   const add = (label, d, cells, mod, modality) => {
     const r = rec(label); if (!r || !d) return;
     const dim = modality && !/^text$/i.test(modality) ? `${modality.toLowerCase().replace(/[^a-z]+/g, '_')}_${d.dim}` : d.dim;
-    for (const p of cells) r.dims.push({ dim, usd: p.usd, tier: p.tier, mod: { batch: mod.batch, geo: 'global', ttl: d.ttl, svc: mod.svc } });
+    for (const p of cells) r.dims.push({ dim, usd: p.usd, tier: paneTier || p.tier, mod: { batch: mod.batch, geo: 'global', ttl: d.ttl, svc: mod.svc }, ...(paneTier ? { ctx_pane: 'long' } : {}) });
   };
+  // Long-context pane: its rates apply above the boundary stated on the page ("Use Short for up to N tokens").
+  const boundary = shortBoundary(textOf(html).replace(/\n/g, ' '));
+  let paneTier = null;
   const meta = (label, rowLabel, value) => {
     const r = rec(label); if (!r) return;
     if (/context\s*(length|window)|上下文/i.test(rowLabel)) r.context_window = countFrom(value) || r.context_window;
@@ -413,6 +431,8 @@ export function parseVendorPricingHtml(vendor, html) {
   };
   for (const t of extractTables(html)) {
     if (t.rows.length < 2) continue;
+    // Only pages that state the Short boundary in prose use Short/Long panes; elsewhere tiers come from the rows.
+    paneTier = t.ctx === 'long' && boundary ? { basis: 'prompt_tokens', gt: boundary, lte: null } : null;
     let hdrRows = 1;
     // A row of <th> cells is a header row only if it carries no price (Google marks the first price row with <th>).
     while (hdrRows < Math.min(3, t.rows.length - 1) && t.rows[hdrRows].every((c) => c.head) && !t.rows[hdrRows].some((c) => /\$\s*[0-9]/.test(c.text))) hdrRows++;
@@ -483,7 +503,7 @@ export function parseVendorPricingHtml(vendor, html) {
   for (const r of records.values()) {
     for (const a of r.dims) {
       if (a.tier) continue;
-      const above = r.dims.find((b) => b.dim === a.dim && b.tier?.gt && b.mod.batch === a.mod.batch && b.mod.ttl === a.mod.ttl && b.mod.svc === a.mod.svc);
+      const above = r.dims.find((b) => b.dim === a.dim && b.tier?.gt && !b.ctx_pane && b.mod.batch === a.mod.batch && b.mod.ttl === a.mod.ttl && b.mod.svc === a.mod.svc);
       if (above) a.tier = { basis: 'prompt_tokens', gt: null, lte: above.tier.gt };
     }
     const seenK = new Set();
@@ -500,10 +520,13 @@ export function parseVendorPricingHtml(vendor, html) {
   }
   // A long-context price boundary stated in prose ("Use Short for up to 272,000 input tokens. Above that, use Long")
   // whose Long rates were not extracted: recorded so prompts above it are TIER_UNVERIFIED, never priced at Short.
-  const shortUpTo = /use\s+short\s+(?:pricing\s+|rates\s+)?for\s+(?:prompts\s+)?up\s+to\s+([0-9][0-9,]*)\s*(k)?\s*(?:input\s+)?tokens/i.exec(text);
-  if (shortUpTo) {
-    const thr = String(Number(shortUpTo[1].replace(/,/g, '')) * (shortUpTo[2] ? 1000 : 1));
-    for (const r of records.values()) if (r.dims.some((a) => a.dim === 'input') && !r.dims.some((a) => a.tier)) r.tier_thresholds_unpriced = [thr];
+  // Models with Long rates for only some service tiers keep the boundary for the others (above it they are unverified).
+  if (boundary) {
+    for (const r of records.values()) {
+      if (!r.dims.some((a) => a.dim === 'input')) continue;
+      const longFor = new Set(r.dims.filter((a) => a.ctx_pane).map((a) => `${a.mod.batch}|${a.mod.svc}`));
+      if (!r.dims.some((a) => a.tier) || r.dims.some((a) => !a.tier && a.dim === 'input' && !longFor.has(`${a.mod.batch}|${a.mod.svc}`) && longFor.size)) r.tier_thresholds_unpriced = [boundary];
+    }
   }
   const vendor_notices = noticesFrom(text, vendor);
   const geo = [...text.matchAll(/inference_geo:?\s*["“]?(\w+)["”]?\s*applies a\s*([0-9.]+)\s*x/gi)].map((g) => ({ geo: g[1].toLowerCase(), mult: g[2], excerpt: text.slice(Math.max(0, g.index - 120), g.index + 160) }));
@@ -657,7 +680,7 @@ export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = (
     if (spec.id === 'artificialanalysis') headers['x-api-key'] = env[spec.env];
     let res = await fetchText(fetchImpl, url, headers);
     if (!res.ok) return { ...base, error: `HTTP_${res.status}` };
-    let records = [], extra = {}, vendorNotices = [];
+    let records = [], extra = {}, vendorNotices = [], longProbe = null;
     if (spec.kind === 'vendor_page' && spec.crawl === 'llms_index') {
       // Index of per-model Markdown pages; each page carries its own price table. Fetched sequentially, capped.
       const links = [...new Set([...res.text.matchAll(/\]\((\/llms\/models\/[a-z0-9.-]+\/llms\.txt)\)/g)].map((m) => m[1]))].slice(0, 120);
@@ -690,6 +713,19 @@ export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = (
         const md = await fetchText(fetchImpl, mdUrl, headers).catch(() => null);
         if (md?.ok && md.text.length > 200) { const p2 = parse(markdownToHtml(md.text)); if (!empty(p2)) { parsed = p2; res = { ...md, text: md.text }; extra.markdown_fallback = mdUrl; } }
       }
+      // The page states a long-context boundary but its Long rates are not in the HTML (client-side toggle): the
+      // Markdown export of the same page usually carries every pane.
+      const longGap = (p) => (p.records || []).some((r) => r.tier_thresholds_unpriced?.length);
+      const longCount = (p) => (p.records || []).reduce((n, r) => n + r.dims.filter((a) => a.ctx_pane).length, 0);
+      if (!empty(parsed) && longGap(parsed) && !/\.md(\?|$)/.test(url)) {
+        const mdUrl = url.split('#')[0].replace(/\?.*$/, '').replace(/\/$/, '') + '.md';
+        const md = await fetchText(fetchImpl, mdUrl, headers).catch(() => null);
+        const p2 = md?.ok && md.text.length > 200 ? parse(markdownToHtml(md.text)) : null;
+        if (p2 && longCount(p2) > 0 && (p2.records?.length || 0) >= (parsed.records?.length || 0) * 0.8) { parsed = p2; res = { ...md, text: md.text }; extra.markdown_fallback = mdUrl; extra.markdown_reason = 'LONG_CONTEXT_RATES'; }
+        else longProbe = { markdown: md?.ok ? (p2 ? 'NO_LONG_PANES' : 'TOO_SHORT') : `HTTP_${md?.status ?? 'ERR'}`,
+          markers: [...new Set([...res.text.matchAll(/(?:data-[a-z-]+|aria-[a-z-]+|value|id|role)="[^"]{0,60}\b(?:short|long)\b[^"]{0,30}"/gi)].map((m) => m[0]))].slice(0, 12),
+          long_labels: (res.text.match(/>\s*Long(?:\s+context)?\s*</gi) || []).length };
+      }
       records = parsed.records || []; extra.min_cacheable = parsed.min || []; extra.vendor_multipliers = parsed.vendor_multipliers || [];
       vendorNotices = parsed.vendor_notices || []; // kept out of extract_sha256 so the dual-node comparison is unchanged
       if (empty(parsed)) extra.diagnostic = { bytes: res.text.length, title: (/<title[^>]*>([^<]{0,120})/i.exec(res.text) || [])[1] || null, tables: (res.text.match(/<table/gi) || []).length };
@@ -701,7 +737,7 @@ export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = (
     const sha256 = await sha256Hex(res.text);
     const extract_sha256 = await sha256Hex(stableStringify({ records: records.map((r) => [r.model_id, r.channel, r.dims]), extra }));
     const ok = records.length > 0 || (extra.min_cacheable?.length > 0);
-    return { ...base, vendor_notices: vendorNotices, ok, error: ok ? null : `NO_RECORDS_EXTRACTED${extra.diagnostic ? ` (${extra.diagnostic.bytes} bytes, ${extra.diagnostic.tables} tables, title: ${extra.diagnostic.title})` : ''}`, final_url: res.url, bytes: res.text.length, sha256, extract_sha256, records, ...extra };
+    return { ...base, vendor_notices: vendorNotices, ...(longProbe ? { long_context_probe: longProbe } : {}), ok, error: ok ? null : `NO_RECORDS_EXTRACTED${extra.diagnostic ? ` (${extra.diagnostic.bytes} bytes, ${extra.diagnostic.tables} tables, title: ${extra.diagnostic.title})` : ''}`, final_url: res.url, bytes: res.text.length, sha256, extract_sha256, records, ...extra };
   } catch (e) {
     return { ...base, error: String(e?.name === 'AbortError' ? 'TIMEOUT' : e?.message || e).slice(0, 200) };
   }

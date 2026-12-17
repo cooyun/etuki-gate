@@ -147,9 +147,41 @@ export function sanitizePrev(prev, vendor = prev?.vendor) {
   return { ...prev, channels };
 }
 
+const plainMod = (d) => !d.mod?.batch && (d.mod?.svc || 'standard') === 'standard' && (d.mod?.geo || 'global') === 'global';
+/**
+ * The vendor states a long-context boundary but its rates above it are not machine-readable (client-side toggle).
+ * Secondary sources that publish a tier at exactly that boundary, and whose rate below it equals the vendor's own,
+ * supply the rate above it. Labelled as secondary (CORROBORATED_SECONDARY with two independent sources, otherwise
+ * SECONDARY_SINGLE, which never decides a bill verdict without opt-in) and marked derived; never VERIFIED, and it does
+ * not change the channel status. A vendor-published Long rate replaces it.
+ */
+function addSecondaryLongTier(fresh, recs, tierEvidence, channel, ev) {
+  const thresholds = [...new Set((tierEvidence || []).filter((t) => t.rates_published === false && t.channel === channel).map((t) => String(t.threshold)))];
+  for (const T of thresholds) for (const dim of ['input', 'output', 'cache_read']) {
+    const short = fresh.find((f) => f.dim === dim && !f.tier && plainMod(f) && LEDGER_GRADE.has(f.status));
+    if (!short || fresh.some((f) => f.dim === dim && plainMod(f) && f.tier?.gt != null)) continue;
+    const evs = [];
+    for (const r of recs) {
+      if (isAuthoritativeFor(r, channel)) continue;
+      const dims = (r.dims || []).filter((d) => d.dim === dim && plainMod(d));
+      const lo = dims.find((d) => !d.tier || (d.tier.gt == null && String(d.tier.lte) === T));
+      const hi = dims.find((d) => d.tier && String(d.tier.gt) === T && d.tier.lte == null);
+      if (lo && hi && agrees(lo.usd, short.usd)) evs.push({ ...ev(r, hi.usd), via: r.channel });
+    }
+    if (!evs.length) continue;
+    const groups = []; for (const e of evs) { const g = groups.find((x) => agrees(x[0].usd, e.usd)); g ? g.push(e) : groups.push([e]); }
+    groups.sort((a, b) => b.length - a.length);
+    if (groups.length > 1 && new Set(groups[0].map((e) => e.src)).size <= new Set(groups[1].map((e) => e.src)).size) continue; // sources disagree
+    const srcCount = new Set(groups[0].map((e) => e.src)).size;
+    fresh.push({ dim, usd: groups[0][0].usd, tier: { basis: 'prompt_tokens', gt: T, lte: null }, mod: { ...short.mod },
+      status: srcCount >= 2 ? 'CORROBORATED_SECONDARY' : 'SECONDARY_SINGLE', derived: 'LONG_CONTEXT_FROM_SECONDARY', ev: groups[0].slice(0, 8) });
+  }
+}
+
 export function consolidate(observations, previous = {}, now = new Date().toISOString()) {
   const health = observations.map((o) => ({ source: o.source, kind: o.kind, url: o.final_url || o.url, ok: !!o.ok, error: o.error || null,
-    records: o.records?.length || 0, retrieved_at: o.retrieved_at, sha256: o.sha256 || null, extract_sha256: o.extract_sha256 || null, rendered: !!o.rendered }));
+    records: o.records?.length || 0, retrieved_at: o.retrieved_at, sha256: o.sha256 || null, extract_sha256: o.extract_sha256 || null, rendered: !!o.rendered,
+    ...(o.long_context_probe ? { long_context_probe: o.long_context_probe } : {}) }));
   const failedSources = new Set(observations.filter((o) => !o.ok).map((o) => o.source));
   const records = [];
   for (const o of observations) if (o.ok) for (const r of o.records || []) {
@@ -240,6 +272,7 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
         if (status === 'CONFLICT') discrepancies.push({ model: id, channel, key: k, values: evs.map((e) => [e.src, e.usd]), at: now });
         fresh.push({ ...atom, usd: groups[0][0].usd, status, ev: evs });
       }
+      if (channel === `vendor:${vendor}`) addSecondaryLongTier(fresh, recs, doc.tier_evidence, channel, ev);
       // ---- merge with history ----
       const prevCh = prev?.channels?.[channel];
       const prevAtoms = prevCh?.atoms || [];
@@ -250,7 +283,7 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
       const prevCurrent = new Map(prevAtoms.filter((a) => a.to == null).map((a) => [keyOf(a), a]));
       for (const f of fresh) {
         const k = keyOf(f); const old = prevCurrent.get(k); prevCurrent.delete(k);
-        if (old && old.usd === f.usd) { atoms.push({ ...old, status: f.status, ev: f.ev.slice(0, 8), ...(f.valid_until ? { valid_until: f.valid_until, promo_excerpt: f.promo_excerpt } : {}) }); continue; }
+        if (old && old.usd === f.usd) { const kept = { ...old, status: f.status, ev: f.ev.slice(0, 8), ...(f.valid_until ? { valid_until: f.valid_until, promo_excerpt: f.promo_excerpt } : {}) }; if (f.derived) kept.derived = f.derived; else delete kept.derived; atoms.push(kept); continue; }
         if (old && old.usd !== f.usd) {
           const big = (() => { const a = parseRate(old.usd), b = parseRate(f.usd); return a > 0n && absBig(b - a) * 100n > a * 60n; })();
           if (big && !LEDGER_GRADE.has(f.status)) { // hold the previous value until an authoritative source confirms a >60 % move
@@ -274,7 +307,7 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
       const statuses = cur.map((a) => a.status);
       const status = statuses.length ? statuses.sort((a, b) => (STATUS_RANK[a] ?? 5) - (STATUS_RANK[b] ?? 5)).find((s) => s !== 'REJECTED' && s !== 'NEEDS_REVIEW') || 'REJECTED' : 'EMPTY';
       // channel status = weakest ledger-relevant core dimension (input/output) status
-      const core = cur.filter((a) => (a.dim === 'input' || a.dim === 'output') && !a.mod?.batch && (a.mod?.svc || 'standard') === 'standard');
+      const core = cur.filter((a) => (a.dim === 'input' || a.dim === 'output') && !a.mod?.batch && (a.mod?.svc || 'standard') === 'standard' && !a.derived);
       const coreStatus = core.length ? core.map((a) => a.status).sort((a, b) => (STATUS_RANK[b] ?? 5) - (STATUS_RANK[a] ?? 5))[0] : status;
       doc.channels[channel] = { status: coreStatus, write_premium: writePremium, atoms: dedupeHistory(atoms), retrieved_at: now };
     }

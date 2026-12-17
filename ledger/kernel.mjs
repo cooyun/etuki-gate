@@ -144,7 +144,7 @@ function rateFor(ch, dim, want, basis, atMs) {
   const rate = parseRate(hit.usd);
   if (rate === null) return { status: 'MISSING' };
   const promoNote = hit.valid_until ? `PROMO_RATE_UNTIL_${String(hit.valid_until).slice(0, 10)}` : null;
-  return { status: 'OK', atom: hit, rate, mult, notes: [geoNote, batchNote, histNote, promoNote].filter(Boolean) };
+  return { status: 'OK', atom: hit, rate, mult, notes: [geoNote, batchNote, histNote, promoNote, hit.derived || null].filter(Boolean) };
 }
 
 function smallestTierThreshold(doc, ch) {

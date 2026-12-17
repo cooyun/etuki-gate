@@ -31,6 +31,9 @@ export function llmsTxt(f, { full = false, brief = null } = {}) {
     `- Signed ledger manifest (Merkle root, Ed25519): ${SITE}/api/v1/ledger/pack`,
     `- Per-model leaf hashes: ${SITE}/api/v1/ledger/pack/leaves/0`,
     `- Source health: ${SITE}/api/v1/ledger/health`,
+    '',
+    '## Contact',
+    '- support@etuki.com (support, billing, security reports; see /.well-known/security.txt)',
   ];
   if (full && f?.sources) lines.push('', '## Sources', ...f.sources.map((s) => `- ${s.source} (${s.kind}): ${s.ok ? 'ok' : `failed: ${s.error}`} · ${s.records} records · retrieved ${s.retrieved_at} · ${s.url}`));
   if (full && brief) lines.push('', `## Today's brief (${brief.date})`, ...(brief.headlines || []).map((h) => `- ${h.name} (${h.id}): input $${h.input_usd_per_1m}/1M, output $${h.output_usd_per_1m}/1M — ${h.source_url || ''}`));
