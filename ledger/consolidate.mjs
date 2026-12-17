@@ -398,6 +398,24 @@ export function facts(models, health, { now, tools = [], dualNode = {} } = {}) {
 // ---------- free models ----------
 const ZERO = /^0(\.0+)?$/;
 const OR_BASE = 'https://openrouter.ai/api/v1';
+/** The id the vendor's API expects ("gemini-2.5-flash-lite"), not the ledger's canonical id ("gemini-2-5-flash-lite"). */
+export function nativeModelId(d) {
+  const suffix = String(d.id).split('/').slice(1).join('/');
+  const norm = (a) => a.toLowerCase().replace(/[._]/g, '-');
+  return (d.aliases || []).find((a) => /^[a-z0-9][a-z0-9.\-]*$/i.test(a) && norm(a) === suffix) || suffix;
+}
+/** What a free model is for, so chat models are not mixed with speech, realtime or robotics endpoints. */
+export function freeUseOf(d) {
+  const t = `${d.id} ${d.name || ''}`.toLowerCase(), out = d.modalities?.output || [];
+  if (/\btts\b|text-to-speech/.test(t) || (out.includes('audio') && !out.includes('text'))) return 'speech';
+  if (/transcrib|whisper|\basr\b/.test(t)) return 'transcription';
+  if (/\blive\b|native-audio|realtime|translate/.test(t)) return 'realtime';
+  if (/robotics/.test(t)) return 'robotics';
+  if (/embed/.test(t)) return 'embedding';
+  if (/\b(image|imagen|veo|video|lyria)\b/.test(t) && !out.includes('text')) return 'media';
+  return 'chat';
+}
+
 /** How to call a vendor's own free tier (OpenAI-compatible base URL where the vendor offers one). */
 const VENDOR_FREE_CALL = {
   google: { provider: 'Google AI Studio', base_url: 'https://generativelanguage.googleapis.com/v1beta/openai', needs_key: 'Gemini API key from https://aistudio.google.com/api-keys (free, no billing)',
@@ -429,7 +447,7 @@ export function freeModels(models, now, { endedDays = 30 } = {}) {
     const until = [inp.valid_until, out.valid_until].filter(Boolean).sort()[0] || null;
     const row = { id: d.id, name: d.name, vendor: d.vendor, channel: ch, context_window: d.context_window ?? null,
       free_since: [inp.from, out.from].filter(Boolean).sort()[0] || null, last_confirmed_at: lastAt,
-      valid_until: until, model_retires_at: d.expiration_date ?? null, call: callOf(d, ch, ev.find((e) => e.url)?.url) };
+      valid_until: until, model_retires_at: d.expiration_date ?? null, use: freeUseOf(d), call: callOf(d, ch, ev.find((e) => e.url)?.url) };
     if (until && Date.parse(until) <= nowMs) { ended.push({ ...row, ended_at: until, reason: 'EXPIRED' }); continue; }
     if (c.carried_forward) {
       if (lastAt && nowMs - Date.parse(lastAt) <= endedDays * 86400e3) ended.push({ ...row, ended_at: lastAt, reason: c.carried_forward });
@@ -440,12 +458,15 @@ export function freeModels(models, now, { endedDays = 30 } = {}) {
   for (const d of Object.values(models || {})) {
     const ft = d.vendor_free_tier; if (!ft) continue;
     const call = VENDOR_FREE_CALL[d.vendor] || { provider: d.vendor, base_url: null, needs_key: null, limits: null };
-    active.push({ id: d.id, name: d.name, vendor: d.vendor, channel: `vendor:${d.vendor}`, kind: 'vendor_free_tier', context_window: d.context_window ?? null,
+    const use = freeUseOf(d);
+    active.push({ id: d.id, name: d.name, vendor: d.vendor, channel: `vendor:${d.vendor}`, kind: 'vendor_free_tier', use, context_window: d.context_window ?? null,
       free_since: null, last_confirmed_at: ft.confirmed_at || null, valid_until: null, model_retires_at: d.expiration_date ?? null,
       used_to_improve_products: ft.used_to_improve_products ?? null, carried_forward: ft.carried_forward || null,
-      call: { provider: call.provider, base_url: call.base_url, model: d.id.split('/').slice(1).join('/'), page: ft.url || null, needs_key: call.needs_key, limits: call.limits } });
+      // The OpenAI-compatible base URL serves chat models only; speech, realtime and robotics models link to the vendor page.
+      call: { provider: call.provider, base_url: use === 'chat' ? call.base_url : null, model: nativeModelId(d), page: ft.url || null, needs_key: call.needs_key, limits: call.limits } });
   }
   const byNew = (a, b) => String(b.free_since || '').localeCompare(String(a.free_since || '')) || a.id.localeCompare(b.id);
-  return { generated_at: now, active: active.sort(byNew), ended: ended.sort((a, b) => String(b.ended_at).localeCompare(String(a.ended_at))),
+  const chatFirst = (a, b) => (a.use === 'chat' ? 0 : 1) - (b.use === 'chat' ? 0 : 1) || (a.kind === 'vendor_free_tier' ? 0 : 1) - (b.kind === 'vendor_free_tier' ? 0 : 1) || byNew(a, b);
+  return { generated_at: now, active: active.sort(chatFirst), ended: ended.sort((a, b) => String(b.ended_at).localeCompare(String(a.ended_at))),
     note: 'Free per the listing source at the time shown. Free variants and vendor free tiers carry provider rate limits, may use your content to improve the provider’s products (see used_to_improve_products) and can be withdrawn without notice.' };
 }

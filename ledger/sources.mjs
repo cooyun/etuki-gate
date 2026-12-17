@@ -512,6 +512,16 @@ export function parseVendorPricingHtml(vendor, html) {
     r.aliases = [...new Set(r.aliases)];
   }
   const text = textOf(html).replace(/\n/g, ' ');
+  paneTier = null;
+  // Prices stated only in prose ("Command R 03-2024 pricing is $0.50/1M tokens for input and $1.50/1M tokens for
+  // output"; Cohere lists older models this way): used only for models no table on the page priced.
+  for (const m of text.matchAll(/([A-Za-z][\w.+\- ]{2,48}?)\s+pricing\s+is\s+\$\s*([0-9]+(?:\.[0-9]+)?)\s*\/\s*1M\s+tokens\s+for\s+input\s+and\s+\$\s*([0-9]+(?:\.[0-9]+)?)\s*\/\s*1M\s+tokens\s+for\s+output/gi)) {
+    const label = m[1].replace(/^(?:and|the|for|while|existing customers:?)\s+/i, '').trim();
+    const r = rec(label); if (!r || r.dims.length) continue;
+    add(label, { dim: 'input', ttl: null }, [{ usd: perMToPerM(m[2]), tier: null }], { batch: false, svc: 'standard' }, null);
+    add(label, { dim: 'output', ttl: null }, [{ usd: perMToPerM(m[3]), tier: null }], { batch: false, svc: 'standard' }, null);
+    r.prose_price = true;
+  }
   // Promotional prices with a published end date ("Promotional Ultrafast pricing for GPT-6.2 Astra and Sol ends
   // February 28, 2027 (Pacific time)"): the matching service-tier atoms carry valid_until and stop pricing after it.
   for (const p of promotionsFrom(text)) for (const id of p.models) {
