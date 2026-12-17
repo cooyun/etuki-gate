@@ -5,6 +5,9 @@ import { priceUsage } from './kernel.mjs';
 import { usd30, toCount } from './decimal.mjs';
 
 const GRADE_W = { VERIFIED: 1, AUTHORITATIVE_SINGLE: 0.8, CORROBORATED_SECONDARY: 0.3 };
+// A change is reported only when the new price has publishable evidence and is not a time-of-day rate flip.
+const PUBLISHABLE = new Set(['VERIFIED', 'AUTHORITATIVE_SINGLE', 'CORROBORATED_SECONDARY']);
+export const reportableChange = (c) => PUBLISHABLE.has(c.status) && !c.time_of_day;
 
 function moveSize(change) {
   if (!change.old || !change.new) return 0.5;
@@ -41,7 +44,7 @@ export function buildBrief({ models, index, changes, radar, date, now }) {
   // Models already listed at the ledger's first collection are dated by their release date, not by our first sighting.
   let genesis = Infinity; for (const e of index) { const t = Date.parse(e.fs || ''); if (t < genesis) genesis = t; }
   const seenAt = (e) => { const t = Date.parse(e.fs || now); if (Number.isFinite(genesis) && t - genesis < 6 * 3600e3) { const r = Date.parse(`${e.rel || ''}T00:00:00Z`); return Number.isFinite(r) ? r : 0; } return t; };
-  const recentChanges = changes.filter((c) => Date.parse(c.at) >= week);
+  const recentChanges = changes.filter((c) => Date.parse(c.at) >= week && reportableChange(c));
   const changedIds = new Set(recentChanges.map((c) => c.model));
   const newIds = new Set(radar.filter((r) => Date.parse(r.first_seen_at) >= week).map((r) => r.id));
   const top = [...index].sort((a, b) => (b.pop || 0) - (a.pop || 0)).slice(0, 50).map((e) => e.id);

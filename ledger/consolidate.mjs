@@ -332,6 +332,20 @@ export function consolidate(observations, previous = {}, now = new Date().toISOS
     if (!Object.keys(doc.channels).length && !recs.some((r) => r.discovery) && !prev) continue;
     models[id] = doc;
   }
+  // Time-of-day prices (DeepSeek peak / off-peak): a router or host showing the vendor's other current rate is the
+  // schedule, not a price change. Flagged so feeds and briefs leave it out (the raw change stays in changes:recent).
+  // Dated snapshots and aliases (deepseek-pro-latest, -0813) have no vendor channel of their own, so the pairs are
+  // collected per vendor and dimension from every model whose vendor channel carries a schedule.
+  const peakPairs = new Set();
+  for (const d of Object.values(models)) {
+    const v = d?.channels?.[`vendor:${d.vendor}`]; if (!v?.peak_schedule) continue;
+    const cur = (v.atoms || []).filter((a) => a.to == null && !a.mod?.batch && !a.tier);
+    for (const a of cur) for (const b of cur) if (a !== b && a.dim === b.dim && a.mod?.svc !== b.mod?.svc) peakPairs.add(`${d.vendor}|${a.dim}|${a.usd}|${b.usd}`);
+  }
+  if (peakPairs.size) for (const c of changes) {
+    const d = models[c.model]; if (!d || c.old == null || c.new == null || c.tier) continue;
+    if (peakPairs.has(`${d.vendor}|${c.dim}|${c.old}|${c.new}`)) c.time_of_day = true;
+  }
   // Retired names the vendor still accepts and bills as a current model: their vendor channel is the current model's.
   for (const d of Object.values(models)) {
     const vkey = `vendor:${d.vendor}`, vch = d.channels?.[vkey];
