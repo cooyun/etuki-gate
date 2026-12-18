@@ -13,6 +13,7 @@ import { routerHandlers } from './router-tools.mjs';
 import { suiteHandlers } from './suites.mjs';
 import { ledgerHandlers } from './ledger-tools.mjs';
 import { decorateTaskEconomics } from './task-economics.mjs';
+import { trustHandlers } from './trust-tools.mjs';
 
 const DAY = 86400e3;
 const base = (tool, ctx, extra = {}) => ({ tool_executed: tool, plan: ctx.plan?.id || 'free', evaluated_at: new Date(ctx.now).toISOString(), ...extra });
@@ -287,7 +288,7 @@ H.get_model_identity = async (a, ctx) => {
 };
 
 export const TOOL_HANDLERS = H;
-Object.assign(H, routerHandlers, ledgerHandlers);
+Object.assign(H, routerHandlers, ledgerHandlers, trustHandlers);
 Object.assign(H, suiteHandlers(H));
 H.get_compute_job = async (a, ctx) => (typeof ctx.job === 'function' ? ctx.job(String(a.job_id || ''), String(a.token || ''))
   : base('get_compute_job', ctx, { status: 'JOBS_ONLY_ON_HOSTED', note: 'Jobs exist only on the hosted server; local runs have no edge limit.' }));

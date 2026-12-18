@@ -5,6 +5,12 @@ const pct = (v) => (v === null || v === undefined ? '\u2014' : `${v}%`);
 const m = (label, value, tone = 'neutral') => ({ label, value: value === undefined || value === null ? '\u2014' : String(value), tone });
 
 const SPECIFIC = {
+  channel_trust_check: (o) => ({
+    headline: o.recommended ? `Use ${o.recommended.channel} (grade ${o.recommended.grade}) for ${o.model}` : (o.status === 'OK' ? `No channel for ${o.model} meets the grade` : o.status),
+    metrics: [m('Channels', o.channels?.length), m('Probed', o.probe_data?.channels_probed_for_model ?? 0),
+      ...(o.channels || []).slice(0, 4).map((c) => m(c.channel, `${c.grade ?? 'not probed'} · $${c.usd_per_1m?.input ?? '\u2014'} in${c.warnings?.length ? ` · ${c.warnings[0]}` : ''}`, c.grade === 'F' ? 'bad' : c.grade === 'A' ? 'good' : 'neutral')),
+      ...(o.stale_consensus_flag ? [m('Vendor price', 'aggregator consensus, vendor page not confirmed recently', 'warn')] : [])],
+    next: o.recommended ? null : 'Lower min_grade, or check https://www.etuki.com/probes for which channels are probed.' }),
   attribute_team_spend_waste: (o) => ({
     headline: o.headline || (o.status === 'OK' ? 'No leak found' : o.status),
     metrics: [m('Requests priced', o.summary ? `${o.summary.priced}/${o.summary.requests}` : null), m('Billed', money(o.summary?.billed_usd)), m('Ledger', money(o.summary?.ledger_usd)),

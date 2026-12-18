@@ -63,6 +63,8 @@ export function openapi(f) {
     '/api/v1/ledger/model/{id}': get('Model document with priced atoms, evidence and history (any id format)', [p('id')], 'ModelLookup'),
     '/api/v1/ledger/radar': get('Vendor-first new model radar'),
     '/api/v1/ledger/provenance': get('Per-source timestamps (last polled, last rate change), vendor-page confirmation and stale-consensus flag for every model', [q('stale'), q('vendor'), q('q'), q('offset'), q('limit')]),
+    '/api/v1/ledger/chain': get('Hash-chained, Ed25519-signed history of every published epoch (newest first) with a check of the newest links', [q('limit')]),
+    '/api/v1/probes/badge': get('Embeddable SVG trust badge for one channel and model', [q('channel', true), q('model', true)]),
     '/api/v1/probes': get('Channel probes: tokenizer fingerprint, prompt-cache pass-through and hidden tokens per channel and model, with signed runs'),
     '/api/v1/network': get('Measured network: billed vs list, substitution, cache hits and provider error rates from opt-in meters'),
     '/api/v1/ledger/changes': get('Recent price changes'),

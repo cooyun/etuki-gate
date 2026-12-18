@@ -5,7 +5,7 @@
 MCP server for AI API cost work on a signed price ledger: exact bill reconciliation, prompt-cache economics,
 long-context tiers and same-model routing across vendors, clouds and routers. Vendor pricing pages come first,
 public datasets are cross-checks, every price carries its source and retrieval time, and an unknown price is
-`null`, never $0. All 21 tools are read-only.
+`null`, never $0. All 22 tools are read-only.
 
 - Website: https://www.etuki.com · free tools: https://www.etuki.com/free
 - Hosted endpoint (Streamable HTTP, no install, no account): `https://www.etuki.com/api/v1/mcp`
@@ -25,7 +25,7 @@ Local stdio (usage data stays on your machine; set `ETUKI_OFFLINE=1` to use only
 { "mcpServers": { "etuki": { "command": "npx", "args": ["-y", "etuki-finops-mcp"] } } }
 ```
 
-## Tools (21)
+## Tools (22)
 
 | Tool | What it does |
 |---|---|
@@ -42,6 +42,7 @@ Local stdio (usage data stays on your machine; set `ETUKI_OFFLINE=1` to use only
 | `optimize_prompt_cache_layout` | Prompt layout plan |
 | `check_context_cliff` | Context tier boundaries |
 | `list_supported_models` | Model ledger search |
+| `channel_trust_check` | Channel trust check |
 | `get_compute_job` | Result of a large job running off the edge |
 | `route_plan` | Routing plans across the models and channels you can call |
 | `ledger_proof` | Price provenance: past prices, history, evidence, proofs and disputes |

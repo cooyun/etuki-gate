@@ -2,6 +2,7 @@ import { AUTO_ROUTE_DEF, ROUTER_TOOL_DEFS } from './router-tools.mjs';
 import { LEDGER_TOOL_DEFS, JOB_TOOL_DEF } from './ledger-tools.mjs';
 import { SUITE_DEFS, MERGED_TOOL_NAMES } from './suites.mjs';
 import { TASK_ECON_PROPS } from './task-economics.mjs';
+import { TRUST_TOOL_DEF } from './trust-tools.mjs';
 // The Etuki MCP tools (count = TOOL_DEFS.length, the single source for every surface): names are stable; behaviour is backed by the collected ledger.
 const usageSchema = {
   type: 'object', additionalProperties: true,
@@ -83,6 +84,7 @@ export const TOOL_DEFS = [
     inputSchema: { type: 'object', additionalProperties: false, properties: { query: { type: 'string' }, provider: { type: 'string' }, channel: { type: 'string' }, status: { type: 'string', enum: ['any', 'ledger', 'verified'] }, min_context: { type: ['integer', 'string'] }, offset: { type: 'integer' }, limit: { type: 'integer' } } } },
   ...ROUTER_TOOL_DEFS,
   ...LEDGER_TOOL_DEFS,
+  TRUST_TOOL_DEF,
   JOB_TOOL_DEF,
 ];
 // Every callable definition (the 13 original tools, the task-level suites, the job tool and every merged

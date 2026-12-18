@@ -1,7 +1,7 @@
 // Build the document set the edge serves. Everything is derived from the consolidated ledger.
 import { indexEntry, radar as buildRadar, facts as buildFacts, qualityGate, freeModels } from './consolidate.mjs';
 import { buildBrief } from './brief.mjs';
-import { leafHash, merkleRoot, signManifest } from './sign.mjs';
+import { leafHash, merkleRoot, signManifest, nextChainLink } from './sign.mjs';
 import { sha256Hex } from './sources.mjs';
 import { LISTED_TOOL_NAMES as TOOL_NAMES } from './tool-defs.mjs';
 import { vendorGrade } from './compare.mjs';
@@ -43,7 +43,7 @@ export const searchRow = (e) => [e.id, e.name, e.vendor, e.st, e.h?.input ?? nul
  * consolidated: output of consolidate(); prevChanges: earlier change list; now: ISO; signingJwk: optional Ed25519 private JWK.
  * Returns { docs: [{key, body, sha256}], summary }.
  */
-export async function buildDocs(consolidated, { prevChanges = [], now = new Date().toISOString(), signingJwk = null, dualNode = {}, briefHistory = [], briefIndex = [] } = {}) {
+export async function buildDocs(consolidated, { prevChanges = [], now = new Date().toISOString(), signingJwk = null, dualNode = {}, briefHistory = [], briefIndex = [], prevChain = [] } = {}) {
   const { models, changes, discrepancies, health, notices = [] } = consolidated;
   const ids = Object.keys(models).sort();
   const index = ids.map((id) => indexEntry(models[id]));
@@ -76,6 +76,11 @@ export async function buildDocs(consolidated, { prevChanges = [], now = new Date
   let manifest = { epoch: now, root, count: ids.length, generated_at: now, leaf_algorithm: 'sha256("leaf:" + canonical_json(model_doc))', node_algorithm: 'sha256("node:" + left + right), odd node promoted' };
   if (signingJwk) manifest = await signManifest(manifest, signingJwk);
   else manifest = { ...manifest, alg: null, signature: null, note: 'Signing key not configured on the collector; root is published unsigned.' };
+  // Epoch chain: this epoch links to the newest published one (prevChain newest first). See sign.mjs.
+  const chainPrev = (Array.isArray(prevChain) ? prevChain : []).filter((l) => l && l.epoch !== now).sort((a, b) => b.index - a.index);
+  const link = await nextChainLink(chainPrev[0] || null, manifest, signingJwk);
+  manifest = { ...manifest, chain_index: link.index, prev_chain_hash: link.prev_chain_hash, chain_hash: link.chain_hash, chain_signature: link.signature };
+  const chainLog = [link, ...chainPrev].slice(0, 20000);
 
   const docs = [
     ...ids.map((id) => ({ key: `model:${id}`, value: models[id] })),
@@ -103,11 +108,12 @@ export async function buildDocs(consolidated, { prevChanges = [], now = new Date
     { key: 'brief:dates', value: dates },
     { key: 'brief:index', value: bindex },
     { key: 'pack:latest', value: manifest },
+    { key: 'chain:log', value: chainLog },
     { key: 'health', value: health },
   ];
   const out = [];
   for (const d of docs) { const body = JSON.stringify(d.value); out.push({ key: d.key, body, sha256: await sha256Hex(body) }); }
-  return { docs: out, summary: { models: ids.length, changes: changes.length, discrepancies: discrepancies.length, root, signed: !!manifest.signature, brief_date: date, sources_ok: facts.sources_ok, sources_total: facts.sources_total } };
+  return { docs: out, summary: { models: ids.length, changes: changes.length, discrepancies: discrepancies.length, root, signed: !!manifest.signature, chain_index: link.index, chain_hash: link.chain_hash, brief_date: date, sources_ok: facts.sources_ok, sources_total: facts.sources_total } };
 }
 
 /** Split docs into POST bodies under maxBytes, skipping unchanged keys. */

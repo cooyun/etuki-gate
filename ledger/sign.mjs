@@ -55,6 +55,47 @@ export async function verifyManifest(manifest) {
   } catch { return false; }
 }
 
+// ---------- epoch chain ----------
+// Every published epoch is linked to the one before it: chain_hash = sha256("etuki-chain|" + previous chain_hash +
+// "|" + epoch + "|" + Merkle root). Changing or removing any past epoch changes every later chain_hash, so the
+// published history cannot be rewritten or backfilled without it showing. Each link carries its own Ed25519 signature
+// (the pack signature itself is unchanged, so clients that only verify the pack keep working). The daily copy on the
+// public ledger-data git branch is an independent timestamp of the chain head.
+export const GENESIS = 'genesis';
+export const chainMessage = (l) => `etuki-ledger-chain|${l.index}|${l.epoch}|${l.root}|${l.count}|${l.prev_chain_hash}|${l.chain_hash}`;
+export async function chainHash(prevHash, epoch, root) { return sha256Hex(`etuki-chain|${prevHash || GENESIS}|${epoch}|${root}`); }
+
+/** Next link after `prev` (newest previous link, or null for the first epoch). */
+export async function nextChainLink(prev, manifest, privateJwk = null) {
+  const index = prev ? Number(prev.index) + 1 : 0;
+  const prev_chain_hash = prev?.chain_hash || GENESIS;
+  const link = { index, epoch: manifest.epoch, root: manifest.root, count: manifest.count, prev_chain_hash, chain_hash: await chainHash(prev_chain_hash, manifest.epoch, manifest.root) };
+  if (!privateJwk) return { ...link, alg: null, signature: null };
+  const key = await crypto.subtle.importKey('jwk', privateJwk, { name: 'Ed25519' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, key, enc.encode(chainMessage(link))));
+  return { ...link, alg: 'Ed25519', signature: b64u(sig), key_id: (await sha256Hex(privateJwk.x)).slice(0, 16) };
+}
+
+/**
+ * Verify a chain given newest first (as published). Returns { ok, length, head, problems[] }.
+ * publicJwk: { kty, crv, x } to check signatures (optional; without it only the hash links are checked).
+ */
+export async function verifyChain(links, publicJwk = null) {
+  const problems = [];
+  const asc = [...(links || [])].sort((a, b) => a.index - b.index);
+  let key = null;
+  if (publicJwk?.x) try { key = await crypto.subtle.importKey('jwk', { kty: 'OKP', crv: 'Ed25519', x: publicJwk.x }, { name: 'Ed25519' }, false, ['verify']); } catch { problems.push('BAD_PUBLIC_KEY'); }
+  for (let i = 0; i < asc.length; i++) {
+    const l = asc[i], prev = asc[i - 1];
+    if (prev && l.index !== prev.index + 1) problems.push(`GAP_BEFORE_${l.index}`);
+    if (prev && l.prev_chain_hash !== prev.chain_hash) problems.push(`BROKEN_LINK_${l.index}`);
+    if ((await chainHash(l.prev_chain_hash, l.epoch, l.root)) !== l.chain_hash) problems.push(`BAD_HASH_${l.index}`);
+    if (key && l.signature && !(await crypto.subtle.verify({ name: 'Ed25519' }, key, fromB64u(l.signature), enc.encode(chainMessage(l))))) problems.push(`BAD_SIGNATURE_${l.index}`);
+    if (key && !l.signature) problems.push(`UNSIGNED_${l.index}`);
+  }
+  return { ok: problems.length === 0, length: asc.length, head: asc.at(-1)?.chain_hash ?? null, first_epoch: asc[0]?.epoch ?? null, problems };
+}
+
 export async function generateSigningKey() {
   const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
   return crypto.subtle.exportKey('jwk', pair.privateKey);
