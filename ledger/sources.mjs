@@ -3,6 +3,7 @@
 // Only source locations live here (configuration). Every model, price, tier and date comes from the fetched bytes.
 import { canonicalId, canonicalVendor, classifyChannel, modelSlug, vendorFromModelName, idModifiers } from './resolve.mjs';
 import { toScaled, fromScaled, RATE_SCALE } from './decimal.mjs';
+import { sha256Hex, stableStringify } from './hash-utils.mjs';
 
 export const VENDOR_PAGES = [
   { vendor: 'anthropic', kind: 'pricing', url: 'https://platform.claude.com/docs/en/about-claude/pricing' },
@@ -39,16 +40,6 @@ export const AUX_SOURCES = [
   { id: 'artificialanalysis', kind: 'benchmark', url: 'https://artificialanalysis.ai/api/v2/data/llms/models', env: 'ARTIFICIAL_ANALYSIS_API_KEY' },
 ];
 
-const enc = new TextEncoder();
-export async function sha256Hex(text) {
-  const buf = await globalThis.crypto.subtle.digest('SHA-256', typeof text === 'string' ? enc.encode(text) : text);
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-export function stableStringify(v) {
-  if (v === null || typeof v !== 'object') return JSON.stringify(v);
-  if (Array.isArray(v)) return '[' + v.map(stableStringify).join(',') + ']';
-  return '{' + Object.keys(v).filter((k) => v[k] !== undefined).sort().map((k) => JSON.stringify(k) + ':' + stableStringify(v[k])).join(',') + '}';
-}
 
 // per-token -> per-1M decimal string (exact)
 export function perTokenToPerM(v) {

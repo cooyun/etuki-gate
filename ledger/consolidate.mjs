@@ -2,7 +2,7 @@
 // Pure ESM; runs on the collector host (gw-sg / CI). The Worker never consolidates.
 import { modelSlug, canonicalVendor, canonicalId } from './resolve.mjs';
 import { parseRate, absBig, toCount } from './decimal.mjs';
-import { stableStringify } from './sources.mjs';
+import { stableStringify } from './hash-utils.mjs';
 
 const AGREE_REL_PPM = 5000n; // 0.5 %: different datasets round differently
 export const STATUS_RANK = { VERIFIED: 0, AUTHORITATIVE_SINGLE: 1, CORROBORATED_SECONDARY: 2, SECONDARY_SINGLE: 3, NEEDS_REVIEW: 7, CONFLICT: 8, REJECTED: 9 };

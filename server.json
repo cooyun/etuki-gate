@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cooyun/etuki-finops-mcp",
   "description": "Signed LLM price ledger with source evidence: bill reconciliation, cache economics, cost routing.",
-  "version": "41.0.0",
+  "version": "2026.1219.513",
   "repository": {
     "url": "https://github.com/cooyun/etuki-gate",
     "source": "github"
@@ -18,7 +18,7 @@
     {
       "registryType": "npm",
       "identifier": "etuki-finops-mcp",
-      "version": "1.4.0",
+      "version": "2026.1219.513",
       "transport": {
         "type": "stdio"
       }

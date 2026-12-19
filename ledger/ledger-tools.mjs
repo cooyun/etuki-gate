@@ -4,7 +4,7 @@
 import { priceUsage, normalizeUsage, reconcile, fingerprintBill, selectChannel, horizonCurve } from './kernel.mjs';
 import { toCount, usd30, parseUsd30, ratio, absBig } from './decimal.mjs';
 import { leafHash, merkleProof, verifyProof, verifyManifest } from './sign.mjs';
-import { sha256Hex, stableStringify } from './sources.mjs';
+import { sha256Hex, stableStringify } from './hash-utils.mjs';
 import { scoreOf, channelsOf, runCost, workloadOf } from './router.mjs';
 import { provenanceOf } from './provenance.mjs';
 

@@ -22,5 +22,6 @@
       "type": "http",
       "url": "https://www.etuki.com/api/v1/mcp"
     }
-  }
+  },
+  "version": "2026.1219.513"
 }

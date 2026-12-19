@@ -1,6 +1,6 @@
 // Transparency log for the ledger: Merkle root over model documents + Ed25519 signature (WebCrypto).
 // The private key lives only on the collector host; the public JWK is published with every pack.
-import { sha256Hex, stableStringify } from './sources.mjs';
+import { sha256Hex, stableStringify } from './hash-utils.mjs';
 
 const enc = new TextEncoder();
 const hexToBytes = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16)));

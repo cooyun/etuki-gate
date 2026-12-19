@@ -1,6 +1,6 @@
 {
   "name": "etuki-finops",
-  "version": "1.0.0",
+  "version": "2026.1219.513",
   "description": "AI FinOps MCP on a signed LLM price ledger with per-field source evidence (vendor pricing pages first, public datasets as cross-checks): bill reconciliation, prompt-cache audit, long-context tiers and cost routing.",
   "mcpServers": {
     "etuki-finops": {

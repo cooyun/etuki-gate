@@ -12,7 +12,7 @@ export const PLANS = [
     pitch: 'Multi-provider reconciliation, webhooks and a year of price history.',
     limits: { hosted_calls_per_day: 15000, rows_per_call: 500000, explain_depth: 4, time_machine_days: 730, fingerprint_matches: 25, alerts: 50, signed_reports_per_month: 10, ci_repos: 5, seats: 1, webhooks: true, history_days: 365, export: true, support: 'Email, 1 business day' } },
   { id: 'team', checkout: { monthly: 'BILL_BUSINESS_MONTHLY' }, name: 'Team', audience: 'Engineering teams up to 10', price: { monthly: 299 },
-    pitch: 'Org-wide CI cache gates, team spend attribution and monthly finance packs.',
+    pitch: 'Org-wide CI cache gates, private channel-trust monitoring run on your own CI, team spend attribution and monthly finance packs.',
     limits: { hosted_calls_per_day: 75000, rows_per_call: 5000000, explain_depth: 4, time_machine_days: null, fingerprint_matches: 50, alerts: 250, signed_reports_per_month: null, ci_repos: null, seats: 10, webhooks: true, history_days: null, export: true, support: 'Shared Slack/email, same business day' } },
   { id: 'enterprise', checkout: { monthly: 'BILL_ENTERPRISE_MONTHLY' }, name: 'Enterprise', audience: 'Finance-grade governance', price: { monthly: 999, from: true },
     pitch: 'Dedicated collector node, private contract rates, private deployment and a written uptime commitment in the order form.',

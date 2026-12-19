@@ -6,7 +6,7 @@
 import { reconcile, priceUsage, normalizeUsage, cacheTtlPlan, tierBoundaries, horizonCurve, fingerprintBill, selectChannel } from './kernel.mjs';
 import { toCount, usd30, parseRate, ONE_MULT, ratio, parseUsd30, absBig } from './decimal.mjs';
 import { similarity, canonicalVendor } from './resolve.mjs';
-import { sha256Hex, stableStringify } from './sources.mjs';
+import { sha256Hex, stableStringify } from './hash-utils.mjs';
 import { TOOL_NAMES } from './tool-defs.mjs';
 import { auditTeam, parseExport } from './audit.mjs';
 import { routerHandlers } from './router-tools.mjs';

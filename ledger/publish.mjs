@@ -2,7 +2,7 @@
 import { indexEntry, radar as buildRadar, facts as buildFacts, qualityGate, freeModels } from './consolidate.mjs';
 import { buildBrief } from './brief.mjs';
 import { leafHash, merkleRoot, signManifest, nextChainLink } from './sign.mjs';
-import { sha256Hex } from './sources.mjs';
+import { sha256Hex } from './hash-utils.mjs';
 import { LISTED_TOOL_NAMES as TOOL_NAMES } from './tool-defs.mjs';
 import { vendorGrade } from './compare.mjs';
 import { cardFromEntry, FEATURED_STATUSES, DIR_PAGE } from './cards.mjs';
