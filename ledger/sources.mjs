@@ -424,6 +424,12 @@ export function parseVendorPricingHtml(vendor, html) {
   };
   for (const t of extractTables(html)) {
     if (t.rows.length < 2) continue;
+    // Fine-tuning / training price tables are a different product line from base inference pricing
+    // (fine-tuned inference typically costs more than the base model -- observed 2026-12-20 for
+    // OpenAI's gpt-4.1 table: $3/$12 fine-tuning inference folded into the base vendor:openai chat
+    // channel, where every independent aggregator agreed on the real base rate of $2/$8). Never let
+    // a table under a Fine-tuning heading overwrite the base model's standard chat-completion price.
+    if (t.headings.some((h) => /fine-?tun(e|ing)/i.test(h))) continue;
     // Only pages that state the Short boundary in prose use Short/Long panes; elsewhere tiers come from the rows.
     paneTier = t.ctx === 'long' && boundary ? { basis: 'prompt_tokens', gt: boundary, lte: null } : null;
     let hdrRows = 1;
