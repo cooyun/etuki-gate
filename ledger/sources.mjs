@@ -37,7 +37,11 @@ export const AUX_SOURCES = [
   { id: 'litellm', kind: 'dataset', url: 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json' },
   { id: 'models.dev', kind: 'dataset', url: 'https://models.dev/api.json' },
   { id: 'helicone', kind: 'dataset', url: 'https://www.helicone.ai/api/llm-costs' },
-  { id: 'artificialanalysis', kind: 'benchmark', url: 'https://artificialanalysis.ai/api/v2/data/llms/models', env: 'ARTIFICIAL_ANALYSIS_API_KEY' },
+  // Dec 2026: Artificial Analysis retired the v2 "/data/llms/models" path (HTTP 410 Gone) in favor of
+  // "/language/models" (Pro+) / "/language/models/free" (any tier, Free-shape body). The free-shape path
+  // accepts Free, Pro or Commercial keys and is what we need (headline indices + pricing), so use it regardless
+  // of which tier the configured key actually is - avoids a silent Pro-only 403 if the key is ever a Free key.
+  { id: 'artificialanalysis', kind: 'benchmark', url: 'https://artificialanalysis.ai/api/v2/language/models/free', env: 'ARTIFICIAL_ANALYSIS_API_KEY' },
 ];
 
 
@@ -193,7 +197,8 @@ export function parseArtificialAnalysis(json) {
     out.push({ raw_id: m.slug || m.id, vendor, model_id: canonicalId(m.slug || m.name, vendor), name: m.name || null, channel: null, dims: [],
       release_date: isoDate(m.release_date),
       quality: { intelligence_index: ev.artificial_analysis_intelligence_index ?? null, coding_index: ev.artificial_analysis_coding_index ?? null,
-        output_tokens_per_second: m.median_output_tokens_per_second ?? null, source: 'artificialanalysis' } });
+        // performance.* (median_*) is retired (null from Dec 10, 2026); performance_v3 headline mean is the live field now.
+        output_tokens_per_second: m.performance_v3?.mean_output_tokens_per_second ?? m.median_output_tokens_per_second ?? null, source: 'artificialanalysis' } });
   }
   return out;
 }
@@ -789,8 +794,24 @@ export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = (
       if (empty(parsed)) extra.diagnostic = { bytes: res.text.length, title: (/<title[^>]*>([^<]{0,120})/i.exec(res.text) || [])[1] || null, tables: (res.text.match(/<table/gi) || []).length };
     } else {
       const json = JSON.parse(res.text);
-      records = spec.id === 'openrouter' ? parseOpenRouter(json) : spec.id === 'litellm' ? parseLiteLLM(json) : spec.id === 'models.dev' ? parseModelsDev(json)
-        : spec.id === 'helicone' ? parseHelicone(json) : spec.id === 'artificialanalysis' ? parseArtificialAnalysis(json) : spec.kind === 'vendor_api' ? parseVendorModelList(spec.vendor, json) : [];
+      if (spec.id === 'artificialanalysis') {
+        // The free-shape endpoint is paginated (page_size ~200); walk pagination.has_more to get every model.
+        const pages = [json];
+        let guard = 0;
+        while (pages[pages.length - 1]?.pagination?.has_more && guard < 50) {
+          guard++;
+          const next = (pages[pages.length - 1].pagination.page || guard) + 1;
+          const pageUrl = url + (url.includes('?') ? '&' : '?') + 'page=' + next;
+          const pageRes = await fetchText(fetchImpl, pageUrl, headers).catch(() => null);
+          if (!pageRes?.ok) break;
+          try { pages.push(JSON.parse(pageRes.text)); } catch { break; }
+        }
+        records = parseArtificialAnalysis({ data: pages.flatMap((p) => p?.data || []) });
+        extra.pages_fetched = pages.length;
+      } else {
+        records = spec.id === 'openrouter' ? parseOpenRouter(json) : spec.id === 'litellm' ? parseLiteLLM(json) : spec.id === 'models.dev' ? parseModelsDev(json)
+          : spec.id === 'helicone' ? parseHelicone(json) : spec.kind === 'vendor_api' ? parseVendorModelList(spec.vendor, json) : [];
+      }
     }
     const sha256 = await sha256Hex(res.text);
     const extract_sha256 = await sha256Hex(stableStringify({ records: records.map((r) => [r.model_id, r.channel, r.dims]), extra }));
