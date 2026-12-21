@@ -197,7 +197,9 @@ H.attribute_team_spend_waste = async (a, ctx) => {
     max_key_hour_usd: a.max_key_hour_usd ?? a.max_account_hour_usd, min_cache_hit_pct: a.min_cache_hit_pct,
     onProgress: ctx.progress, yieldFn: () => new Promise((r) => setTimeout(r, 0)) });
   return base('attribute_team_spend_waste', ctx, { ...res, rows_received: rows.length, truncated, row_cap: cap,
-    privacy: 'Keys are masked to their last 4 characters; prompt text is never read.' });
+    privacy: 'Keys are masked to their last 4 characters; prompt text is never read.',
+    next_step: 'Found a leak worth switching away from? auto_route_task_by_quality_tier picks the replacement without lowering quality, ' +
+      'and route_compile_policy turns that choice into ready LiteLLM/OpenRouter/Vercel AI SDK/Cloudflare AI Gateway config -- no manual router setup.' });
 };
 H.auto_route_task_by_quality_tier = async (a, ctx) => {
   const idx = await ctx.index();

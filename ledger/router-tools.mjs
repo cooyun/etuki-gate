@@ -35,10 +35,14 @@ export const ROUTER_TOOL_DEFS = [
     { model: { type: 'string' }, channels: quality.channels, ...workload }, ['model']),
   def('route_switch_penalty', 'Mid-session switch penalty (cache-aware)',
     'WHEN TO USE: Decide whether moving a running session from one model to another pays off once the warm prompt cache is lost. Returns per-turn costs and the number of remaining turns needed to break even.',
-    { from_model: { type: 'string' }, to_model: { type: 'string' }, prefix_tokens: tok, new_tokens_per_turn: tok, output_tokens: tok, turns: { type: 'integer', default: 20 }, channels: quality.channels }, ['from_model', 'to_model', 'prefix_tokens']),
+    { from_model: { type: 'string' }, to_model: { type: 'string' }, prefix_tokens: tok, new_tokens_per_turn: tok, output_tokens: tok, turns: { type: 'integer', default: 20 },
+      timeout_rate_from: { type: 'number', minimum: 0, maximum: 1, default: 0, description: 'Share of requests to the current (from) model that time out and must be retried at its own cost before one succeeds, e.g. 0.05 for 5%. Raises its effective per-turn cost and can shorten (or remove) the break-even.' },
+      timeout_rate_to: { type: 'number', minimum: 0, maximum: 1, default: 0, description: 'Same, for the candidate (to) model after switching.' }, channels: quality.channels }, ['from_model', 'to_model', 'prefix_tokens']),
   def('route_cascade_breakeven', 'Cheap-first cascade break-even',
     'WHEN TO USE: Evaluate "try the cheaper supported model, escalate to the strong one if your check rejects it". Returns the acceptance rate needed to save money and, given your measured rate, the exact expected saving.',
-    { cheap_model: { type: 'string' }, strong_model: { type: 'string' }, acceptance_rate: { type: 'number' }, check_tokens: { ...tok, description: 'Extra tokens if the cheap model also verifies its answer; 0 for tests/rules.' }, channels: quality.channels, ...workload }, ['cheap_model', 'strong_model']),
+    { cheap_model: { type: 'string' }, strong_model: { type: 'string' }, acceptance_rate: { type: 'number' }, check_tokens: { ...tok, description: 'Extra tokens if the cheap model also verifies its answer; 0 for tests/rules.' },
+      timeout_rate_cheap: { type: 'number', minimum: 0, maximum: 1, default: 0, description: 'Share of cheap-model attempts that time out: that attempt\u2019s cost is wasted and the request still falls back to the strong model. Raises the acceptance rate needed to break even and the expected cost per request.' },
+      channels: quality.channels, ...workload }, ['cheap_model', 'strong_model']),
   def('route_shadow_eval_plan', 'Prove "no quality drop" before switching',
     'WHEN TO USE: Plan a shadow test on your own traffic that proves a cheaper supported model is not worse than the current one: samples needed (non-inferiority, your margin/confidence/power), exact eval cost and payback days.',
     { current_model: quality.current_model, candidate_model: { type: 'string' }, judge_model: { type: 'string' }, baseline_pass_rate: { type: 'number', default: 0.9 }, margin: { type: 'number', default: 0.02 },
@@ -117,13 +121,15 @@ export const routerHandlers = {
     const T = 'route_switch_penalty', [from, to] = await Promise.all([resolveOne(ctx, a.from_model), resolveOne(ctx, a.to_model)]);
     const prefix = toCount(a.prefix_tokens), nt = toCount(a.new_tokens_per_turn ?? 1000), o = toCount(a.output_tokens ?? 500);
     if (!from || !to) return bad(T, ctx, 'MODEL_NOT_IN_LEDGER'); if ([prefix, nt, o].includes(null)) return bad(T, ctx, 'INVALID_TOKENS');
-    return out(T, ctx, R.switchPenalty({ from, to, prefix, newTokens: nt, output: o, turns: Math.max(1, Number(a.turns) || 20), allowed: a.channels, now: ctx.now }));
+    return out(T, ctx, R.switchPenalty({ from, to, prefix, newTokens: nt, output: o, turns: Math.max(1, Number(a.turns) || 20),
+      timeoutRateFrom: Number(a.timeout_rate_from) || 0, timeoutRateTo: Number(a.timeout_rate_to) || 0, allowed: a.channels, now: ctx.now }));
   },
   async route_cascade_breakeven(a, ctx) {
     const T = 'route_cascade_breakeven', [cheap, strong] = await Promise.all([resolveOne(ctx, a.cheap_model), resolveOne(ctx, a.strong_model)]), wl = R.workloadOf(a);
     if (!cheap || !strong) return bad(T, ctx, 'MODEL_NOT_IN_LEDGER'); if (!wl) return bad(T, ctx, 'INVALID_WORKLOAD');
     const acc = a.acceptance_rate === undefined ? null : Number(a.acceptance_rate);
-    return out(T, ctx, R.cascade({ cheap, strong, wl: { ...wl, N: 1n }, acceptance: Number.isFinite(acc) ? acc : null, checkTokens: toCount(a.check_tokens ?? 0) ?? 0n, allowed: a.channels, now: ctx.now }));
+    return out(T, ctx, R.cascade({ cheap, strong, wl: { ...wl, N: 1n }, acceptance: Number.isFinite(acc) ? acc : null, checkTokens: toCount(a.check_tokens ?? 0) ?? 0n,
+      timeoutRateCheap: Number(a.timeout_rate_cheap) || 0, allowed: a.channels, now: ctx.now }));
   },
   async route_shadow_eval_plan(a, ctx) {
     const T = 'route_shadow_eval_plan', [b, c, j] = await Promise.all([resolveOne(ctx, a.current_model), resolveOne(ctx, a.candidate_model), resolveOne(ctx, a.judge_model)]), wl = R.workloadOf(a);

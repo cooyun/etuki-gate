@@ -146,7 +146,7 @@ export function sameWeightsFailover({ doc, wl, allowed, now }) {
 }
 
 // ---------- 3. switch penalty (cache-aware stickiness) ----------
-export function switchPenalty({ from, to, prefix, newTokens, output, turns = 20, allowed, now }) {
+export function switchPenalty({ from, to, prefix, newTokens, output, turns = 20, timeoutRateFrom = 0, timeoutRateTo = 0, allowed, now }) {
   const chA = channelsOf(from, allowed)[0], chB = channelsOf(to, allowed)[0];
   if (!chA || !chB) return { status: 'NO_ALLOWED_CHANNEL' };
   const warm = (d, ch) => priced(d, ch, U({ input: newTokens, cache_read: prefix, output }), {}, now);
@@ -154,28 +154,40 @@ export function switchPenalty({ from, to, prefix, newTokens, output, turns = 20,
   const aW = warm(from, chA), bC = cold(to, chB); let bW = warm(to, chB);
   if (!bW.ok) bW = priced(to, chB, U({ input: newTokens + prefix, output }), {}, now);
   if (!aW.ok || !bC.ok || !bW.ok) return { status: 'UNKNOWN_RATE', issue: [aW, bC, bW].find((x) => !x.ok).issue };
+  const M = 1000000n;
+  // A timeout forces a retry at the same model's own cost; expected cost per completed turn scales by 1/(1 - timeout_rate).
+  // At rate 0 the factor is exactly 1 (M/M), so this reduces to the original undiscounted per-turn costs below.
+  const tFrom = BigInt(Math.round(Math.max(0, Math.min(0.99, timeoutRateFrom)) * 1e6));
+  const tTo = BigInt(Math.round(Math.max(0, Math.min(0.99, timeoutRateTo)) * 1e6));
+  const effA = aW.v * M / (M - tFrom), effBC = bC.v * M / (M - tTo), effBW = bW.v * M / (M - tTo);
   const curve = []; let breakEven = null;
   for (let k = 1; k <= Math.min(500, turns); k++) {
-    const stay = aW.v * BigInt(k), sw = bC.v + bW.v * BigInt(k - 1);
+    const stay = effA * BigInt(k), sw = effBC + effBW * BigInt(k - 1);
     if (breakEven === null && sw < stay) breakEven = k;
     if (k <= 10 || k === turns) curve.push({ turns: k, stay_usd: usd(stay), switch_usd: usd(sw) });
   }
   return { status: 'OK', from: from.id, to: to.id, prefix_tokens: String(prefix), per_turn: { stay_warm_usd: usd(aW.v), switch_first_turn_cold_usd: usd(bC.v), switch_then_warm_usd: usd(bW.v) },
+    timeout_rate_from: timeoutRateFrom, timeout_rate_to: timeoutRateTo,
+    ...((timeoutRateFrom || timeoutRateTo) ? { per_turn_effective: { stay_warm_usd: usd(effA), switch_first_turn_cold_usd: usd(effBC), switch_then_warm_usd: usd(effBW) } } : {}),
     break_even_turns: breakEven, recommendation: breakEven === null ? 'STAY: switching never pays back within the horizon' : `SWITCH only if the session continues for at least ${breakEven} more turns`, curve };
 }
 
 // ---------- 4. cascade break-even ----------
-export function cascade({ cheap, strong, wl, acceptance = null, checkTokens = 0n, allowed, now }) {
+export function cascade({ cheap, strong, wl, acceptance = null, checkTokens = 0n, timeoutRateCheap = 0, allowed, now }) {
   const cs = runCost(cheap, channelsOf(cheap, allowed)[0], wl, {}, now), cb = runCost(strong, channelsOf(strong, allowed)[0], wl, {}, now);
   if (!cs.ok || !cb.ok) return { status: 'UNKNOWN_RATE', issue: (!cs.ok ? cs : cb).issue };
   const chk = checkTokens > 0n ? priced(cheap, channelsOf(cheap, allowed)[0], U({ input: wl.O + checkTokens, output: 64n }), {}, now) : { ok: true, v: 0n };
   const tryCost = cs.per + (chk.ok ? chk.v : 0n);
-  const be = cb.per > 0n ? Number((tryCost * 1000000n) / cb.per) / 1e6 : null; // acceptance rate needed to break even
-  const out = { status: 'OK', cheap: cheap.id, strong: strong.id, per_request: { cheap_usd: usd(cs.per), check_usd: usd(chk.ok ? chk.v : 0n), strong_usd: usd(cb.per) },
+  const M = 1000000n;
+  // Share of cheap-model attempts that time out: that attempt's cost is wasted and the request always falls back to strong,
+  // on top of the normal try/accept/escalate path for the rest. At rate 0 this reduces exactly to the original formulas.
+  const t = BigInt(Math.round(Math.max(0, Math.min(0.99, timeoutRateCheap)) * 1e6));
+  const be = cb.per > 0n ? Number((t * cs.per + (M - t) * tryCost) * M / ((M - t) * cb.per)) / 1e6 : null; // acceptance rate needed to break even
+  const out = { status: 'OK', cheap: cheap.id, strong: strong.id, timeout_rate_cheap: timeoutRateCheap, per_request: { cheap_usd: usd(cs.per), check_usd: usd(chk.ok ? chk.v : 0n), strong_usd: usd(cb.per) },
     break_even_acceptance_rate: be, quality: 'Each final answer is either a cheap answer that passed your acceptance check or the strong model\u2019s answer; quality holds only if the check is as strict as your users.' };
   if (acceptance !== null) {
     const p = BigInt(Math.round(Math.max(0, Math.min(1, acceptance)) * 1e6));
-    const exp = tryCost + (cb.per * (1000000n - p)) / 1000000n;
+    const exp = (t * (cs.per + cb.per)) / M + ((M - t) * tryCost) / M + ((M - t) * (M - p) * cb.per) / (M * M);
     Object.assign(out, { acceptance_rate: acceptance, expected_per_request_usd: usd(exp), saving_per_request_usd: usd(cb.per - exp), saving_pct: pct(cb.per - exp, cb.per), worth_it: exp < cb.per });
   }
   return out;

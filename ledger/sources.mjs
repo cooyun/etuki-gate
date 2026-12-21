@@ -640,10 +640,37 @@ export function parseMinCacheableHtml(vendor, html) {
   const put = (label, value) => { const id = canonicalId(cleanName(label.replace(/^and\s+/i, '')), vendor); if (id?.startsWith(vendor + '/') && !out.has(id)) out.set(id, { model_id: id, value }); };
   for (const t of extractTables(html)) {
     const header = (t.rows[0] || []).map((c) => c.text).join(' ');
-    if (!/minimum/i.test(`${header} ${t.heading} ${t.context.slice(-300)}`) || !/cach/i.test(`${header} ${t.heading} ${t.context.slice(-600)}`)) continue;
+  const tokenCellRe = /^\s*([0-9][0-9,]{1,9})\s*tokens?\s*$/i;
+  const splitLabels = (line) => {
+    let parts = line.split(/,|\band\b/);
+    // Anthropic's own naming convention ("Claude <Family> <Version>") is a reliable extra boundary for the
+    // rare case where two model names share one line with no comma between them (no vendor else uses this path).
+    if (vendor === 'anthropic') parts = parts.flatMap((p) => p.split(/(?=\bClaude\s)/)).filter(Boolean);
+    return parts;
+  };
+    // The table's own header stating "Minimum ... token/length" identifies it directly (this is the shape
+    // Anthropic's page actually uses today: a token count per row, with every model that shares it listed
+    // in the other cell) -- so detection no longer depends on finding "cach" in a nearby heading/context,
+    // which is the fragile link that broke when that heading stopped matching. The original heading/context
+    // check is kept as a second path for any table shaped the other way.
+    const headerLooksLikeMinimum = /minimum/i.test(header) && /(token|length)/i.test(header);
+    const oldHeuristic = /minimum/i.test(`${header} ${t.heading} ${t.context.slice(-300)}`) && /cach/i.test(`${header} ${t.heading} ${t.context.slice(-600)}`);
+    if (!headerLooksLikeMinimum && !oldHeuristic) continue;
     for (const r of t.rows.slice(1)) {
-      const tokens = /([0-9][0-9,]{1,9})\s*tokens?/i.exec(r.map((c) => c.text).slice(1).join(' '));
-      if (tokens) for (const label of firstLine(r[0].text).split(/,|\band\b/)) put(label.trim(), tokens[1].replace(/,/g, ''));
+      // Whichever cell is exactly "<N> tokens" is the threshold; every other cell in the row is label text,
+      // regardless of which column order the page uses. A row with no such cell falls back to the original
+      // orientation (label in column 0, a "<N> tokens" phrase anywhere in the remaining columns).
+      let labelLines = null, tokenValue = null;
+      const exactIdx = r.findIndex((c) => tokenCellRe.test(c.text));
+      if (exactIdx !== -1) {
+        tokenValue = tokenCellRe.exec(r[exactIdx].text)[1].replace(/,/g, '');
+        labelLines = r.filter((_, i) => i !== exactIdx).map((c) => c.text).join('\n').split('\n');
+      } else {
+        const m = /([0-9][0-9,]{1,9})\s*tokens?/i.exec(r.map((c) => c.text).slice(1).join(' '));
+        if (m) { tokenValue = m[1].replace(/,/g, ''); labelLines = (r[0]?.text || '').split('\n'); }
+      }
+      if (tokenValue === null) continue;
+      for (const line of labelLines) for (const label of splitLabels(line)) put(label.trim(), tokenValue);
     }
   }
   const text = decode(html.replace(/<(script|style|svg|noscript|template)\b[\s\S]*?<\/\1>/gi, ' ').replace(/<br\s*\/?>|<\/(li|p|div|h\d|tr)>/gi, '\n').replace(TAG, '')).replace(/[ \t]+/g, ' ');
