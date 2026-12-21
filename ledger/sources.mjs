@@ -18,6 +18,9 @@ export const VENDOR_PAGES = [
   { vendor: 'moonshot', kind: 'pricing', url: 'https://platform.moonshot.ai/llms.txt', format: 'card_list' },
   { vendor: 'zhipu', kind: 'pricing', url: 'https://docs.z.ai/guides/overview/pricing' },
   { vendor: 'cohere', kind: 'pricing', url: 'https://cohere.com/pricing' },
+  // Alibaba Cloud Model Studio (Qwen). help.aliyun.com's own page quotes CNY only; this international docs
+  // mirror is the USD-denominated one ($ per million tokens, same table shape the generic parser already reads).
+  { vendor: 'alibaba', kind: 'pricing', url: 'https://docs.modelstudio.console.alibabacloud.com/en/model-studio/billing-for-model-studio' },
 ];
 // Vendor model lists: discovery only (ids, created dates, context). Keys stay on the collector host.
 export const VENDOR_MODEL_APIS = [
