@@ -438,7 +438,15 @@ export function radar(models, now, days = 30) {
 
 export function facts(models, health, { now, tools = [], dualNode = {} } = {}) {
   const docs = Object.values(models);
-  const byStatus = {}; for (const d of docs) byStatus[d.best_status] = (byStatus[d.best_status] || 0) + 1;
+  // Bucket each model by its best *non-free-channel* status, the same exclusion models_ledger_grade below
+  // applies -- otherwise a model graded only via a free channel (e.g. router:openrouter-free) inflates this
+  // breakdown's VERIFIED/AUTHORITATIVE_SINGLE rows past the stricter header count, and the two numbers drift.
+  const byStatus = {};
+  for (const d of docs) {
+    const paid = Object.entries(d.channels || {}).filter(([k]) => !isFreeChannel(k)).map(([, c]) => c.status);
+    const status = paid.length ? paid.sort((a, b) => (STATUS_RANK[a] ?? 5) - (STATUS_RANK[b] ?? 5))[0] : d.best_status;
+    byStatus[status] = (byStatus[status] || 0) + 1;
+  }
   const vendors = new Set(docs.map((d) => d.vendor)); const channels = new Set(docs.flatMap((d) => Object.keys(d.channels || {})));
   let atomsCurrent = 0, atomsHistory = 0, tiered = 0;
   for (const d of docs) { let t = false; for (const c of Object.values(d.channels || {})) for (const a of c.atoms || []) { if (a.to == null) atomsCurrent++; else atomsHistory++; if (a.tier?.gt || a.tier?.lte) t = true; } if (t) tiered++; }
