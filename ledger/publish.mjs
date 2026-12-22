@@ -43,14 +43,19 @@ export const searchRow = (e) => [e.id, e.name, e.vendor, e.st, e.h?.input ?? nul
  * consolidated: output of consolidate(); prevChanges: earlier change list; now: ISO; signingJwk: optional Ed25519 private JWK.
  * Returns { docs: [{key, body, sha256}], summary }.
  */
+const BAD_ID = /-and-(?:claude|gpt|gemini)-|^(?:us-gov|us|eu|ap)-(?:[a-z]+-)?\d\/|@default$|-default$/;
+
 export async function buildDocs(consolidated, { prevChanges = [], now = new Date().toISOString(), signingJwk = null, dualNode = {}, briefHistory = [], briefIndex = [], prevChain = [] } = {}) {
   const { models, changes, discrepancies, health, notices = [] } = consolidated;
+  const retired = Object.keys(models).filter((id) => BAD_ID.test(id)).sort();
+  for (const id of retired) delete models[id];
   const ids = Object.keys(models).sort();
   const index = ids.map((id) => indexEntry(models[id]));
   const radar = buildRadar(models, now, 45);
-  const allChanges = [...changes, ...prevChanges].slice(0, CHANGES_KEEP);
+  const allChanges = [...changes, ...prevChanges].filter((c) => !BAD_ID.test(c.model)).slice(0, CHANGES_KEEP);
   const facts = buildFacts(models, health, { now, tools: TOOL_NAMES, dualNode });
   facts.quality = qualityGate(models).metrics; // published so anyone can check the gate the run passed
+  facts.retired_ids = retired;
   const date = now.slice(0, 10);
   const brief = buildBrief({ models, index, changes: allChanges, radar, date, now });
   const dates = [date, ...briefHistory.filter((d) => d !== date)].slice(0, 400);

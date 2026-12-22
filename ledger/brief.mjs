@@ -7,7 +7,10 @@ import { usd30, toCount } from './decimal.mjs';
 const GRADE_W = { VERIFIED: 1, AUTHORITATIVE_SINGLE: 0.8, CORROBORATED_SECONDARY: 0.3 };
 // A change is reported only when the new price has publishable evidence and is not a time-of-day rate flip.
 const PUBLISHABLE = new Set(['VERIFIED', 'AUTHORITATIVE_SINGLE', 'CORROBORATED_SECONDARY']);
-export const reportableChange = (c) => PUBLISHABLE.has(c.status) && !c.time_of_day;
+const jump = (c) => { const a = Number(c.old), b = Number(c.new); return a > 0 && b > 0 ? Math.max(a / b, b / a) : 1; };
+export const reportableChange = (c) => PUBLISHABLE.has(c.status) && !c.time_of_day
+  && !String(c.channel || '').startsWith('router:')
+  && (jump(c) < 2 || c.status === 'VERIFIED');
 
 function moveSize(change) {
   if (!change.old || !change.new) return 0.5;

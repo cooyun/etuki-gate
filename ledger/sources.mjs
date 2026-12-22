@@ -1,7 +1,7 @@
 // Source adapters: vendor pricing pages and model-list APIs first, public datasets and routers as auxiliaries.
 // Each adapter returns an Observation { source, kind, url, retrieved_at, sha256, extract_sha256, ok, error, records[] }.
 // Only source locations live here (configuration). Every model, price, tier and date comes from the fetched bytes.
-import { canonicalId, canonicalVendor, classifyChannel, modelSlug, vendorFromModelName, idModifiers } from './resolve.mjs';
+import { canonicalId, isCompoundLabel, canonicalVendor, classifyChannel, modelSlug, vendorFromModelName, idModifiers } from './resolve.mjs';
 import { toScaled, fromScaled, RATE_SCALE } from './decimal.mjs';
 import { sha256Hex, stableStringify } from './hash-utils.mjs';
 
@@ -73,7 +73,7 @@ export function regionOf(rawId, channel, hasGlobalSibling = false) {
   const tail = k.split('/').pop();
   const p = /^(global|us|eu|apac|jp|au|ca|us-gov)\./.exec(tail)?.[1];
   if (p) return p === 'global' ? 'global' : p;
-  const path = /\/((?:us|eu|ap|ca|sa|me|af)[a-z-]*-\d)\//.exec(k)?.[1];
+  const path = /(?:^|\/)((?:us|eu|ap|ca|sa|me|af)-[a-z-]*\d)\//.exec(k)?.[1];
   if (path) return path;
   if (hasGlobalSibling && /^cloud:/.test(channel || '') && /^[a-z0-9-]+\.[a-z]/.test(tail)) return 'regional';
   return 'global';
@@ -410,7 +410,7 @@ function countFrom(text) {
 export function parseVendorPricingHtml(vendor, html) {
   const records = new Map();
   const rec = (label) => {
-    const name = cleanName(label); if (!name) return null;
+    const name = cleanName(label); if (!name || isCompoundLabel(name)) return null;
     const id = canonicalId(name, vendor);
     if (!id || !id.startsWith(vendor + '/')) return null;
     if (!records.has(id)) records.set(id, { raw_id: name, vendor, model_id: id, name, channel: `vendor:${vendor}`, dims: [], aliases: [] });

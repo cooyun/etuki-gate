@@ -42,12 +42,21 @@ export function vendorFromModelName(name) {
   return null;
 }
 
+// A cloud region used as a path prefix is not a vendor.
+const REGION_SEG = /^(?:us-gov|us|eu|ap|ca|sa|me|af)-(?:[a-z]+-)?\d$/i;
+/** Two model names glued into one label ("Claude Opus 5.6 and Claude Opus 5.5"). */
+export function isCompoundLabel(label) {
+  const parts = String(label || '').split(/\s+(?:and|&|or|vs\.?)\s+|\s*[,、]\s*/i).filter(Boolean);
+  return parts.length > 1 && parts.filter((p) => /\d/.test(p)).length > 1;
+}
+
 const DATE_SUFFIX = /(?:[-@_](?:20\d{2}-?\d{2}-?\d{2}|\d{4})|-v\d+(?::\d+)?|:\d+)$/; // -20250929, @20250929, -2502, -v1:0, :0
 const TRAILERS = /(?:-(?:latest|preview|exp|experimental|instruct|chat|online|free|beta))+$/;
 
 /** Canonical slug for comparing names: lowercase, "." and "_" -> "-", vendor prefixes and dates removed. */
 export function modelSlug(raw, { keepDate = false, keepTrailers = true } = {}) {
   let s = String(raw || '').toLowerCase().trim();
+  s = s.replace(/@default$/, '').replace(/^us-gov\.(?=[a-z])/, '');
   s = s.replace(/^~/, '').replace(/^models\//, '').replace(/^(?:us|eu|apac|global|jp|au)\.(?=[a-z])/, '');
   s = s.split(':batch')[0].split(':free')[0].split(':thinking')[0];
   if (s.includes('/')) s = s.split('/').pop().replace(/^(?:us|eu|apac|global|jp|au|ca)\.(?=[a-z])/, '');
@@ -64,7 +73,7 @@ export function modelSlug(raw, { keepDate = false, keepTrailers = true } = {}) {
 export function canonicalId(raw, vendorHint) {
   const text = String(raw || '').trim();
   let vendor = null;
-  if (text.includes('/')) vendor = canonicalVendor(text.split('/')[text.startsWith('models/') ? 1 : 0]);
+  if (text.includes('/')) { const seg = text.split('/')[text.startsWith('models/') ? 1 : 0]; if (!REGION_SEG.test(seg)) vendor = canonicalVendor(seg); }
   if (!vendor) { const dot = text.toLowerCase().replace(/^(?:us|eu|apac|global)\./, '').split('.')[0]; if (VENDOR_OF.has(dot)) vendor = VENDOR_OF.get(dot); }
   if (!vendor || vendor === 'openrouter') vendor = vendorFromModelName(modelSlug(text)) || canonicalVendor(vendorHint) || vendor;
   const slug = modelSlug(text);
