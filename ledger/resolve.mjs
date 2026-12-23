@@ -44,11 +44,15 @@ export function vendorFromModelName(name) {
 
 // A cloud region used as a path prefix is not a vendor.
 const REGION_SEG = /^(?:us-gov|us|eu|ap|ca|sa|me|af)-(?:[a-z]+-)?\d$/i;
-// "accounts" is Fireworks' own id path convention (accounts/<org>/models/<name>, including its own
-// account/org segment for fine-tunes) -- a structural marker, never a vendor. Without this,
-// canonicalVendor('accounts') falls through to its own generic-slug fallback and returns the
-// literal string "accounts" (truthy), so canonicalId never got as far as trying the model name.
-const NONVENDOR_SEG = /^accounts$/i;
+// Inference hosts and gateways that publish other vendors' models under their own namespace (e.g.
+// "fireworks/glm-5-2" is Zhipu's GLM, not a vendor called "fireworks"; "accounts/fireworks/models/..."
+// is Fireworks' own id path convention, "accounts" itself never a vendor either way). Declared here
+// (ahead of classifyChannel, which also uses it) so canonicalId can skip straight past a reseller
+// segment to the real vendor instead of mistaking the reseller name itself for one -- that mistake,
+// just for the literal "accounts", is what put 340 models under a fake "accounts" vendor.
+export const RESELLER_NAMESPACES = new Set(['venice', 'digitalocean', 'nano-gpt', 'aihubmix', 'aimlapi', 'bothub', 'chutes', 'coralbricks', 'deepinfra', 'together', 'together-ai', 'together_ai',
+  'fireworks', 'fireworks-ai', 'fireworks_ai', 'accounts', 'groq', 'cerebras', 'novita', 'hyperbolic', 'lambda', 'nebius', 'sambanova', 'baseten', 'replicate', 'cloudflare', 'vercel', 'perplexity',
+  'github', 'gitlab', 'databricks', 'snowflake', 'abacus', 'poe', 'requesty', 'kilo', 'cline-pass', 'claudinio', 'ambient', 'aki-io', 'amd-tokenlab', 'bee', 'boundless']);
 /** Two model names glued into one label ("Claude Opus 5.6 and Claude Opus 5.5"). */
 export function isCompoundLabel(label) {
   const parts = String(label || '').split(/\s+(?:and|&|or|vs\.?)\s+|\s*[,、]\s*/i).filter(Boolean);
@@ -80,9 +84,10 @@ export function canonicalId(raw, vendorHint) {
   let vendor = null;
   if (text.includes('/')) {
     const seg = text.split('/')[text.startsWith('models/') ? 1 : 0];
-    // "accounts" (Fireworks' own path convention) is a structural marker, not a vendor -- leave
-    // vendor unset so the checks below (dot-prefix, then vendorFromModelName on the real slug) run.
-    if (!REGION_SEG.test(seg) && !NONVENDOR_SEG.test(seg)) vendor = canonicalVendor(seg);
+    // A reseller/host namespace segment ("fireworks/glm-5-2", "accounts/fireworks/models/...") is
+    // never a vendor -- leave vendor unset so the checks below (dot-prefix, then
+    // vendorFromModelName on the real slug) get a chance to find the actual maker.
+    if (!REGION_SEG.test(seg) && !RESELLER_NAMESPACES.has(seg.toLowerCase())) vendor = canonicalVendor(seg);
   }
   if (!vendor) { const dot = text.toLowerCase().replace(/^(?:us|eu|apac|global)\./, '').split('.')[0]; if (VENDOR_OF.has(dot)) vendor = VENDOR_OF.get(dot); }
   if (!vendor || vendor === 'openrouter') vendor = vendorFromModelName(modelSlug(text)) || canonicalVendor(vendorHint) || vendor;
@@ -150,11 +155,6 @@ export function resolveModel(query, index, { limit = 5 } = {}) {
   return { match: clear ? top.e : null, confidence: top ? Number(top.s.toFixed(3)) : 0, candidates: scored.map((x) => ({ ...x.e, score: Number(x.s.toFixed(3)) })) };
 }
 
-// Inference hosts and gateways that publish other vendors' models under their own namespace (e.g. "venice/openai-gpt-63").
-// They never get a vendor:<name> channel, even when the model id starts with their name.
-export const RESELLER_NAMESPACES = new Set(['venice', 'digitalocean', 'nano-gpt', 'aihubmix', 'aimlapi', 'bothub', 'chutes', 'coralbricks', 'deepinfra', 'together', 'together-ai',
-  'fireworks', 'fireworks-ai', 'groq', 'cerebras', 'novita', 'hyperbolic', 'lambda', 'nebius', 'sambanova', 'baseten', 'replicate', 'cloudflare', 'vercel', 'perplexity',
-  'github', 'gitlab', 'databricks', 'snowflake', 'abacus', 'poe', 'requesty', 'kilo', 'cline-pass', 'claudinio', 'ambient', 'aki-io', 'amd-tokenlab', 'bee', 'boundless']);
 // Two spellings for the same reseller across data sources (e.g. litellm says "fireworks_ai", another
 // source says "fireworks-ai"), that RESELLER_NAMESPACES lists as separate entries so neither raw form
 // is rejected -- but classifyChannel used the raw spelling verbatim as the channel key, so the same
