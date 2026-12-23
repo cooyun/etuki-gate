@@ -68,7 +68,14 @@ export function perTokenToPerM(v) {
   return n === null ? null : fromScaled(n, RATE_SCALE);
 }
 export function perMToPerM(v) { const n = toScaled(v, RATE_SCALE); return n === null ? null : fromScaled(n, RATE_SCALE); }
-export function perKToPerM(v) { const n = toScaled(v, RATE_SCALE - 3); return n === null ? null : fromScaled(n, RATE_SCALE); }
+// Per-1K-token price -> per-1M-token price is a *1000 conversion. toScaled(v, scale) encodes v as
+// v * 10^scale; fromScaled(n, RATE_SCALE) later decodes at 10^RATE_SCALE. To get an overall *1000 out
+// of encode-then-decode, the encode scale must be RATE_SCALE + 3 (three MORE digits than the decode
+// scale, so the extra digits are exactly the *1000). This was RATE_SCALE - 3 (three FEWER), which
+// decoded to v / 1000 instead -- a 1,000x-low price that combined with another source's own 1000x
+// elsewhere in the pipeline into the ~1,000,000x-low prices seen on aws-bedrock (and any other
+// source hitting the "1K" branch, e.g. Azure Retail Prices' per-1K meters).
+export function perKToPerM(v) { const n = toScaled(v, RATE_SCALE + 3); return n === null ? null : fromScaled(n, RATE_SCALE); }
 
 const dimAtom = (dim, usd, extra = {}) => (usd === null || usd === undefined ? null : {
   dim, usd, tier: extra.tier || null, mod: { batch: !!extra.batch, geo: extra.geo || 'global', ttl: extra.ttl ?? null, svc: extra.svc || 'standard' },
@@ -516,10 +523,10 @@ export function parseVendorPricingHtml(vendor, html) {
     if (!records.has(id)) records.set(id, { raw_id: name, vendor, model_id: id, name, channel: `vendor:${vendor}`, dims: [], aliases: [] });
     return records.get(id);
   };
-  const add = (label, d, cells, mod, modality) => {
+  const add = (label, d, cells, mod, modality, geo) => {
     const r = rec(label); if (!r || !d) return;
     const dim = modality && !/^text$/i.test(modality) ? `${modality.toLowerCase().replace(/[^a-z]+/g, '_')}_${d.dim}` : d.dim;
-    for (const p of cells) r.dims.push({ dim, usd: p.usd, tier: paneTier || p.tier, mod: { batch: mod.batch, geo: 'global', ttl: d.ttl, svc: mod.svc }, ...(paneTier ? { ctx_pane: 'long' } : {}) });
+    for (const p of cells) r.dims.push({ dim, usd: p.usd, tier: paneTier || p.tier, mod: { batch: mod.batch, geo: geo || 'global', ttl: d.ttl, svc: mod.svc }, ...(paneTier ? { ctx_pane: 'long' } : {}) });
   };
   // Long-context pane: its rates apply above the boundary stated on the page ("Use Short for up to N tokens").
   const boundary = shortBoundary(textOf(html).replace(/\n/g, ' '));
@@ -552,13 +559,23 @@ export function parseVendorPricingHtml(vendor, html) {
     if (colDims.filter(Boolean).length >= 2) {
       const modelCol = Math.max(0, header.findIndex((h, i) => !colDims[i] && /^(model|name)\b/i.test(h)));
       const modalityCol = header.findIndex((h) => /modality/i.test(h));
+      // Some vendor pages (e.g. Alibaba Model Studio) list the SAME model multiple times in this
+      // layout, once per "Service Deployment Scope" (International / Global / the Chinese mainland /
+      // Hong Kong (China) / ...) -- each a genuinely different price, not a newer/older value of the
+      // same one. Without reading this column, those rows silently overwrote each other and looked
+      // like the price had jumped 3x+ overnight (caught as a false LARGE_MOVE_UNCONFIRMED on
+      // 2026-12-23). Fold the scope into geo so each stays its own record instead of colliding.
+      const scopeCol = header.findIndex((h) => /service\s*deployment\s*scope/i.test(h));
+      const geoFrom = (text) => { const s = String(text || '').trim(); if (!s) return null;
+        return s.toLowerCase().replace(/\(china\)/g, '').replace(/[^a-z]+/g, '_').replace(/^_|_$/g, '') || null; };
       for (const r of body) {
         if (!modelLabelOk(r[modelCol]?.text, vendor)) continue;
         const rowCond = r.map((c) => c.text).find((x) => thresholdFrom(x)) || '';
         const rowThr = rowCond ? thresholdFrom(rowCond) : null;
         const rowCondText = rowThr ? (rowThr.side === 'lte' ? `up to ${rowThr.threshold} tokens` : `over ${rowThr.threshold} tokens`) : '';
         const modality = modalityCol >= 0 ? firstLine(r[modalityCol]?.text) : null;
-        r.forEach((c, i) => { if (i !== modelCol && colDims[i] && c !== r[i - 1]) add(r[modelCol].text, colDims[i], parsePriceCell(c.text, `${header[i]} ${rowCondText}`), tableMod, modality); });
+        const geo = scopeCol >= 0 ? geoFrom(r[scopeCol]?.text) : null;
+        r.forEach((c, i) => { if (i !== modelCol && colDims[i] && c !== r[i - 1]) add(r[modelCol].text, colDims[i], parsePriceCell(c.text, `${header[i]} ${rowCondText}`), tableMod, modality, geo); });
       }
       continue;
     }

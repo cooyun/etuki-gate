@@ -50,9 +50,22 @@ const REGION_SEG = /^(?:us-gov|us|eu|ap|ca|sa|me|af)-(?:[a-z]+-)?\d$/i;
 // (ahead of classifyChannel, which also uses it) so canonicalId can skip straight past a reseller
 // segment to the real vendor instead of mistaking the reseller name itself for one -- that mistake,
 // just for the literal "accounts", is what put 340 models under a fake "accounts" vendor.
-export const RESELLER_NAMESPACES = new Set(['venice', 'digitalocean', 'nano-gpt', 'aihubmix', 'aimlapi', 'bothub', 'chutes', 'coralbricks', 'deepinfra', 'together', 'together-ai', 'together_ai',
-  'fireworks', 'fireworks-ai', 'fireworks_ai', 'accounts', 'groq', 'cerebras', 'novita', 'hyperbolic', 'lambda', 'nebius', 'sambanova', 'baseten', 'replicate', 'cloudflare', 'vercel', 'perplexity',
-  'github', 'gitlab', 'databricks', 'snowflake', 'abacus', 'poe', 'requesty', 'kilo', 'cline-pass', 'claudinio', 'ambient', 'aki-io', 'amd-tokenlab', 'bee', 'boundless']);
+export const RESELLER_NAMESPACES_LIST = ['venice', 'digitalocean', 'nano-gpt', 'aihubmix', 'aimlapi', 'bothub', 'chutes', 'coralbricks', 'deepinfra', 'together',
+  'fireworks', 'accounts', 'groq', 'cerebras', 'novita', 'hyperbolic', 'lambda', 'nebius', 'sambanova', 'baseten', 'replicate', 'cloudflare', 'vercel', 'perplexity',
+  'github', 'gitlab', 'databricks', 'snowflake', 'abacus', 'poe', 'requesty', 'kilo', 'cline-pass', 'claudinio', 'ambient', 'aki-io', 'amd-tokenlab', 'bee', 'boundless'];
+export const RESELLER_NAMESPACES = new Set(RESELLER_NAMESPACES_LIST);
+// A data source can write the SAME reseller as "fireworks", "fireworks-ai", "fireworks_ai" or
+// "fireworks.ai" (hyphen, underscore or dot all seen in the wild -- a fourth spelling, the dotted
+// one, is what slipped through the hyphen/underscore-only alias map the first time this was fixed).
+// Stripping the separator alone still leaves "fireworks" split from "fireworksai": the bare name
+// and the "-ai"-suffixed one differ by the literal letters "ai", not by a separator, so each list
+// entry is indexed under BOTH its stripped form and that form with a trailing "ai" -- whichever a
+// source actually wrote, it resolves to the same bare canonical name.
+const stripSep = (s) => String(s || '').toLowerCase().replace(/[-_.\s]+/g, '');
+const RESELLER_STRIPPED = new Map(RESELLER_NAMESPACES_LIST.flatMap((n) => {
+  const s = stripSep(n);
+  return s.endsWith('ai') ? [[s, n]] : [[s, n], [s + 'ai', n]];
+}));
 /** Two model names glued into one label ("Claude Opus 5.6 and Claude Opus 5.5"). */
 export function isCompoundLabel(label) {
   const parts = String(label || '').split(/\s+(?:and|&|or|vs\.?)\s+|\s*[,、]\s*/i).filter(Boolean);
@@ -84,10 +97,11 @@ export function canonicalId(raw, vendorHint) {
   let vendor = null;
   if (text.includes('/')) {
     const seg = text.split('/')[text.startsWith('models/') ? 1 : 0];
-    // A reseller/host namespace segment ("fireworks/glm-5-2", "accounts/fireworks/models/...") is
-    // never a vendor -- leave vendor unset so the checks below (dot-prefix, then
-    // vendorFromModelName on the real slug) get a chance to find the actual maker.
-    if (!REGION_SEG.test(seg) && !RESELLER_NAMESPACES.has(seg.toLowerCase())) vendor = canonicalVendor(seg);
+    // A reseller/host namespace segment ("fireworks/glm-5-2", "fireworks.ai/glm-5-2",
+    // "accounts/fireworks/models/...") is never a vendor, whatever separator it's spelled with --
+    // leave vendor unset so the checks below (dot-prefix, then vendorFromModelName on the real
+    // slug) get a chance to find the actual maker.
+    if (!REGION_SEG.test(seg) && !RESELLER_STRIPPED.has(stripSep(seg))) vendor = canonicalVendor(seg);
   }
   if (!vendor) { const dot = text.toLowerCase().replace(/^(?:us|eu|apac|global)\./, '').split('.')[0]; if (VENDOR_OF.has(dot)) vendor = VENDOR_OF.get(dot); }
   if (!vendor || vendor === 'openrouter') vendor = vendorFromModelName(modelSlug(text)) || canonicalVendor(vendorHint) || vendor;
@@ -155,23 +169,19 @@ export function resolveModel(query, index, { limit = 5 } = {}) {
   return { match: clear ? top.e : null, confidence: top ? Number(top.s.toFixed(3)) : 0, candidates: scored.map((x) => ({ ...x.e, score: Number(x.s.toFixed(3)) })) };
 }
 
-// Two spellings for the same reseller across data sources (e.g. litellm says "fireworks_ai", another
-// source says "fireworks-ai"), that RESELLER_NAMESPACES lists as separate entries so neither raw form
-// is rejected -- but classifyChannel used the raw spelling verbatim as the channel key, so the same
-// reseller silently split into two host:* channels that never got compared against each other (one
-// showing $0.15/$0.6, the other $0.1/$0.1 for the same model, both "single source", no conflict
-// flagged). Canonicalize to one spelling before building the channel key.
-const RESELLER_ALIAS = new Map([['fireworks-ai', 'fireworks'], ['fireworks_ai', 'fireworks'], ['together-ai', 'together'], ['together_ai', 'together']]);
 /** Classify a channel label so reseller and dataset sources are never shown as "direct". */
 export function classifyChannel(provider, vendor) {
   const p = canonicalVendor(provider) || String(provider || '').toLowerCase();
-  let raw = String(provider || '').toLowerCase();
-  raw = RESELLER_ALIAS.get(raw) || raw;
+  const raw = String(provider || '').toLowerCase();
   if (/bedrock/.test(raw)) return 'cloud:aws-bedrock';
   if (/azure/.test(raw)) return 'cloud:azure';
   if (/vertex/.test(raw)) return 'cloud:gcp-vertex';
   if (/openrouter/.test(raw)) return 'router:openrouter';
-  if (RESELLER_NAMESPACES.has(p) || RESELLER_NAMESPACES.has(raw)) return `host:${(RESELLER_ALIAS.get(p) || raw).replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '') || p}`;
+  // Any spelling of the same reseller ("fireworks", "fireworks-ai", "fireworks_ai", "fireworks.ai")
+  // canonicalizes to ONE host:<name> channel key, via RESELLER_STRIPPED, instead of silently
+  // splitting into channels that never get compared against each other for the same model.
+  const canonicalReseller = RESELLER_STRIPPED.get(stripSep(p)) || RESELLER_STRIPPED.get(stripSep(raw));
+  if (canonicalReseller) return `host:${canonicalReseller}`;
   if (p && vendor && p === vendor) return `vendor:${vendor}`;
   if (/^(gemini|google-ai-studio|google)$/.test(raw) && vendor === 'google') return 'vendor:google';
   return `host:${raw.replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '') || 'unknown'}`;
