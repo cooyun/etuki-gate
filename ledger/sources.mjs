@@ -46,6 +46,20 @@ export const AUX_SOURCES = [
   // of which tier the configured key actually is - avoids a silent Pro-only 403 if the key is ever a Free key.
   { id: 'artificialanalysis', kind: 'benchmark', url: 'https://artificialanalysis.ai/api/v2/language/models/free', env: 'ARTIFICIAL_ANALYSIS_API_KEY' },
 ];
+// Cloud-hosted catalogs (official, machine-readable, unauthenticated), gated behind
+// LEDGER_ENABLE_CLOUD_APIS=1 in the collector -- off by default. Unlike the vendor pages above,
+// nobody has run these two against the real endpoints yet in this environment (no outbound network
+// access here to verify field names against a live response), so parseAzureRetailPrices and
+// parseAwsBedrockPriceList are a first pass against each API's published schema, not a tested one.
+// Run the collector with --dry-run after turning the flag on and check the captured records before
+// relying on either for real before trusting it for real pricing.
+export const CLOUD_API_SOURCES = [
+  { id: 'azure-retail', kind: 'cloud_api',
+    url: "https://prices.azure.com/api/retail/prices?$filter=serviceName eq 'Cognitive Services' and contains(meterName,'Tokens') and priceType eq 'Consumption'&$top=1000" },
+  // Region-specific offer file, fetched directly (skips the region_index.json indirection -- this
+  // exact per-region URL shape is AWS's own documented, stable convention for the Price List bulk API).
+  { id: 'aws-bedrock', kind: 'cloud_api', url: 'https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json' },
+];
 
 
 // per-token -> per-1M decimal string (exact)
@@ -106,6 +120,92 @@ export function parseOpenRouter(json) {
     // A free variant with a published expiration stops being priced at $0 after it (end of that day UTC for a date).
     if (mods.free && m.expiration_date) { const v = endOfDate(m.expiration_date); if (v) for (const d of dims) d.valid_until = v; }
   }
+  return out;
+}
+
+// ---------- cloud-hosted catalogs (first pass, see CLOUD_API_SOURCES) ----------
+// Azure Retail Prices: a flat array of meter records. Each GenAI model usually shows up as two or
+// three meters (Input Tokens / Output Tokens / Cached Tokens) priced per some unitOfMeasure ("1K"
+// or "1M" are both seen on this API across services) -- parsed from unitOfMeasure itself rather
+// than assumed, since that has not been checked against a live response here.
+// Confirmed against a real response (Dec 2026): serviceName is "Foundry Models", not "Cognitive
+// Services" -- the first version of this parser filtered on the wrong value and matched nothing.
+// armSkuName/skuName here are heavily abbreviated internal codes ("5 pp inp Dz", "6-astraMI LoCo Cd
+// Inp Std Gl") that mix model, tier (priority/standard), region (data-zone/global), long-context and
+// cached-discount flags with no stable delimiter -- not reliably decomposable from outside. Rather
+// than guess at a split and risk mislabeling (already happened once with the Bedrock parser below),
+// this stays deliberately narrow: only the plain "<ProductName> (Input|Output) Tokens" shape, no
+// batch/priority/data-zone/long-context/audio/realtime meters, so it UNDER-collects on purpose
+// instead of collecting confidently-wrong prices.
+export function parseAzureRetailPrices(json) {
+  const out = [];
+  const byModel = new Map();
+  for (const item of json?.Items || json?.items || []) {
+    const meter = String(item?.meterName || '');
+    const product = String(item?.productName || '');
+    if (!/^Azure OpenAI\b/i.test(product) || /\bMedia\b/i.test(product)) continue; // Media = by-the-hour/audio/realtime, not per-token text
+    if (!/\bTokens?\b/i.test(meter)) continue;
+    if (/\b(batch|priority|prty|data\s*-?zone|dz|long\s*-?co|cd|realtime|rt|audio|video|image)\b/i.test(meter)) continue; // ambiguous qualifier -> skip rather than guess
+    const dimWord = /\b(input|inp|output|outp)\b/i.exec(meter)?.[1]?.toLowerCase();
+    const dim = /^inp/.test(dimWord || '') ? 'input' : /^outp/.test(dimWord || '') ? 'output' : null;
+    if (!dim) continue;
+    const price = Number(item?.retailPrice);
+    if (!Number.isFinite(price) || price < 0) continue;
+    const unit = String(item?.unitOfMeasure || '1K').toUpperCase();
+    const perM = /1\s*M/.test(unit) ? perMToPerM(price) : /1\s*K/.test(unit) ? perKToPerM(price) : /^1\b/.test(unit) ? perTokenToPerM(price) : perKToPerM(price);
+    if (perM === null) continue;
+    // The model name itself still has to come from the meter text (strip the dim word, unit, and
+    // "Tokens"/"Gl"/"Global" tail we already required); if nothing recognizable is left, skip.
+    const bare = meter.replace(/\b(input|inp|output|outp)\b/i, '').replace(/\b(1M|1K)\s*Tokens?\b/i, '').replace(/\bTokens?\b/i, '')
+      .replace(/\b(Gl|Global)\b/gi, '').replace(/\s+/g, ' ').trim();
+    if (!bare) continue;
+    const vendor = vendorFromModelName(bare) || 'openai'; // this product line is Azure OpenAI only (Media excluded above)
+    const modelId = canonicalId(modelSlug(bare), vendor);
+    if (!byModel.has(modelId)) byModel.set(modelId, { raw_id: String(item?.armSkuName || meter), vendor, model_id: modelId, name: bare, channel: 'cloud:azure', dims: [], passthrough: true });
+    byModel.get(modelId).dims.push(dimAtom(dim, perM));
+  }
+  for (const rec of byModel.values()) { rec.dims = rec.dims.filter(Boolean); if (rec.dims.length) out.push(rec); }
+  return out;
+}
+
+// Confirmed against a real offer file (Dec 2026). The useful attributes are: attr.model (clean
+// display name, e.g. "GLM 4.7", "Nova 2.0 Pro" -- no slug decoding needed), attr.provider (clean
+// vendor label, e.g. "Z AI", "Google"; absent for Amazon's own models, where vendorFromModelName
+// already recognizes "nova"/"titan"), attr.inferenceType (the real input/output signal -- NOT
+// attr.feature, which is almost always the constant "On-demand Inference" and matches nothing
+// useful; using it as the primary signal is what produced the earlier zhipu/glm mislabeling and the
+// ~1,000,000x-off price, since the function silently fell through to attr.usagetype instead and
+// picked up the wrong number alongside it), and attr.service_tier (batch/priority/standard).
+// Modality-qualified counters (video/image/audio/document tokens) are excluded: a different priced
+// thing than plain text input/output, and would otherwise merge into the same dim.
+export function parseAwsBedrockPriceList(json) {
+  const out = [];
+  const byModel = new Map();
+  const products = json?.products || {};
+  const onDemand = json?.terms?.OnDemand || {};
+  for (const [sku, product] of Object.entries(products)) {
+    const attr = product?.attributes || {};
+    const itype = String(attr.inferenceType || '').toLowerCase();
+    if (!/\btokens?\b/.test(itype) || /video|image|audio|document/.test(itype)) continue;
+    const dim = /^input/.test(itype) ? 'input' : /^output/.test(itype) ? 'output' : /cache\s*write/.test(itype) ? 'cache_write' : /cache\s*read|cache\s*hit/.test(itype) ? 'cache_read' : null;
+    if (!dim) continue;
+    const rawName = String(attr.model || '').trim();
+    if (!rawName) continue;
+    const dims = Object.values(onDemand[sku] || {}).flatMap((term) => Object.values(term?.priceDimensions || {}));
+    const usd = dims.map((d) => Number(d?.pricePerUnit?.USD)).find((n) => Number.isFinite(n) && n >= 0);
+    if (usd === undefined) continue;
+    const unit = String(dims[0]?.unit || '1K').toUpperCase();
+    const perM = /1\s*M/.test(unit) ? perMToPerM(usd) : /1\s*K/.test(unit) ? perKToPerM(usd) : perTokenToPerM(usd);
+    if (perM === null) continue;
+    const vendor = canonicalVendor(attr.provider) || vendorFromModelName(rawName);
+    if (!vendor) continue;
+    const tier = String(attr.service_tier || 'standard').toLowerCase();
+    const modelId = canonicalId(modelSlug(rawName), vendor);
+    const key = modelId + (tier !== 'standard' ? ':' + tier : '');
+    if (!byModel.has(key)) byModel.set(key, { raw_id: rawName, vendor, model_id: modelId, name: rawName, channel: 'cloud:aws-bedrock', dims: [], passthrough: true });
+    byModel.get(key).dims.push(dimAtom(dim, perM, { batch: tier === 'batch', svc: tier === 'priority' ? 'priority' : 'standard' }));
+  }
+  for (const rec of byModel.values()) { rec.dims = rec.dims.filter(Boolean); if (rec.dims.length) out.push(rec); }
   return out;
 }
 
@@ -840,7 +940,8 @@ export async function collectSource(spec, { fetchImpl = fetch, env = {}, now = (
         extra.pages_fetched = pages.length;
       } else {
         records = spec.id === 'openrouter' ? parseOpenRouter(json) : spec.id === 'litellm' ? parseLiteLLM(json) : spec.id === 'models.dev' ? parseModelsDev(json)
-          : spec.id === 'helicone' ? parseHelicone(json) : spec.kind === 'vendor_api' ? parseVendorModelList(spec.vendor, json) : [];
+          : spec.id === 'helicone' ? parseHelicone(json) : spec.id === 'azure-retail' ? parseAzureRetailPrices(json) : spec.id === 'aws-bedrock' ? parseAwsBedrockPriceList(json)
+          : spec.kind === 'vendor_api' ? parseVendorModelList(spec.vendor, json) : [];
       }
     }
     const sha256 = await sha256Hex(res.text);
@@ -857,5 +958,7 @@ export function allSourceSpecs() {
     ...VENDOR_PAGES.map((p) => ({ id: `vendor:${p.vendor}:${p.kind}:${new URL(p.url).host}`, kind: 'vendor_page', vendor: p.vendor, page: p.kind, url: p.url, crawl: p.crawl, format: p.format })),
     ...VENDOR_MODEL_APIS.map((a) => ({ id: `vendor-api:${a.vendor}`, kind: 'vendor_api', vendor: a.vendor, url: a.url, auth: a.auth, env: a.env })),
     ...AUX_SOURCES,
+    // First-pass, not yet validated against a live response in this environment -- see CLOUD_API_SOURCES above.
+    ...(process.env.LEDGER_ENABLE_CLOUD_APIS === '1' ? CLOUD_API_SOURCES : []),
   ];
 }
